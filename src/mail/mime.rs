@@ -24,6 +24,15 @@ pub struct ParsedMail {
     pub has_attachment: bool,
 }
 
+fn attachment_bytes(body: &mail_parser::PartType<'_>) -> Vec<u8> {
+    match body {
+        mail_parser::PartType::Binary(bytes) | mail_parser::PartType::InlineBinary(bytes) => {
+            bytes.to_vec()
+        }
+        _ => Vec::new(),
+    }
+}
+
 /// Parse a raw message (as fetched from IMAP) into structured fields.
 /// Uses `mail-parser` for the MIME walk, `ammonia` to sanitize HTML.
 pub fn parse(raw: &[u8]) -> Result<ParsedMail> {
@@ -90,13 +99,14 @@ pub fn parse(raw: &[u8]) -> Result<ParsedMail> {
                 None => ct.c_type.to_string(),
             })
             .unwrap_or_else(|| "application/octet-stream".to_string());
-        let size = part.body.len() as u64;
+        let data = attachment_bytes(&part.body);
+        let size = data.len() as u64;
         attachments.push(Attachment {
             part_id: pos.to_string(),
             filename,
             mime,
             size,
-            data: None,
+            data: if data.is_empty() { None } else { Some(data) },
         });
     }
     let has_attachment = !attachments.is_empty();
@@ -182,10 +192,10 @@ fn handle_tag(out: &mut String, tag: &str, in_skip: &mut bool) {
     match name.as_str() {
         "script" | "style" => *in_skip = !is_end,
         "br" | "img" | "hr" => out.push('\n'),
-        "p" | "div" | "li" | "ul" | "ol" | "dl" | "dt" | "dd" | "table" | "thead"
-        | "tbody" | "tr" | "td" | "th" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
-        | "blockquote" | "pre" | "section" | "article" | "header" | "footer"
-        | "nav" | "aside" | "main" | "form" | "fieldset" => {
+        "p" | "div" | "li" | "ul" | "ol" | "dl" | "dt" | "dd" | "table" | "thead" | "tbody"
+        | "tr" | "td" | "th" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "blockquote" | "pre"
+        | "section" | "article" | "header" | "footer" | "nav" | "aside" | "main" | "form"
+        | "fieldset" => {
             if is_end {
                 out.push('\n');
             }
@@ -349,4 +359,51 @@ fn normalize_subject(subject: &str) -> String {
         }
     }
     s.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse;
+
+    #[test]
+    fn parses_mime_body_and_attachment_bytes() {
+        let raw = b"From: Alice <alice@example.test>\r\n\
+To: Bob <bob@example.test>\r\n\
+Subject: MIME flow\r\n\
+Date: Sun, 27 Dec 2026 07:00:00 +0000\r\n\
+Message-ID: <mime@example.test>\r\n\
+MIME-Version: 1.0\r\n\
+Content-Type: multipart/mixed; boundary=\"bound\"\r\n\r\n\
+--bound\r\n\
+Content-Type: text/plain; charset=utf-8\r\n\r\n\
+Hello MIME\r\n\
+--bound\r\n\
+Content-Type: application/octet-stream\r\n\
+Content-Disposition: attachment; filename=\"hello.bin\"\r\n\
+Content-Transfer-Encoding: base64\r\n\r\n\
+AAEC/w==\r\n\
+--bound--\r\n";
+        let parsed = parse(raw).unwrap();
+        assert_eq!(parsed.subject, "MIME flow");
+        assert!(parsed.body_text.contains("Hello MIME"));
+        assert_eq!(parsed.attachments.len(), 1);
+        assert_eq!(parsed.attachments[0].filename, "hello.bin");
+        assert_eq!(
+            parsed.attachments[0].data.as_deref(),
+            Some(&[0, 1, 2, 255][..])
+        );
+    }
+
+    #[test]
+    fn sanitizes_html_and_extracts_text() {
+        let raw = b"From: alice@example.test\r\n\
+To: bob@example.test\r\n\
+Subject: HTML\r\n\
+Content-Type: text/html; charset=utf-8\r\n\r\n\
+<script>alert(1)</script><b>Hello</b><style>body{}</style>";
+        let parsed = parse(raw).unwrap();
+        assert!(!parsed.body_html.contains("script"));
+        assert!(parsed.body_html.contains("<b>Hello</b>"));
+        assert!(super::html_to_text(&parsed.body_html).contains("Hello"));
+    }
 }

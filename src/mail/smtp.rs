@@ -56,9 +56,10 @@ pub async fn send(state: Arc<AppState>, draft: Draft) -> Result<()> {
 /// Assemble the `lettre::Message` from the account (From), the draft
 /// (To/Cc/Bcc/Subject/In-Reply-To/References) and the prepared body.
 fn build_message(account: &Account, draft: &Draft, body: String) -> Result<Message> {
-    let from_address = account.email.parse::<lettre::Address>().map_err(|e| {
-        MailError::Smtp(format!("invalid from address '{}': {e}", account.email))
-    })?;
+    let from_address = account
+        .email
+        .parse::<lettre::Address>()
+        .map_err(|e| MailError::Smtp(format!("invalid from address '{}': {e}", account.email)))?;
     let from_name = if account.display_name.trim().is_empty() {
         None
     } else {
@@ -179,5 +180,52 @@ fn normalize_msg_id(id: &str) -> String {
         id.to_string()
     } else {
         format!("<{id}>")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_message;
+    use crate::types::{Account, AuthKind, Draft, Provider};
+
+    #[test]
+    fn builds_rfc822_message_with_recipients_and_thread_headers() {
+        let account = Account {
+            id: "local".to_string(),
+            email: "alice@example.test".to_string(),
+            display_name: "Alice".to_string(),
+            provider: Provider::Custom,
+            imap_host: "127.0.0.1".to_string(),
+            imap_port: 143,
+            smtp_host: "127.0.0.1".to_string(),
+            smtp_port: 2525,
+            auth: AuthKind::Password,
+            access_token: None,
+            refresh_token: None,
+            token_expiry: 0,
+            password: Some("not-a-real-password".to_string()),
+            signature: String::new(),
+        };
+        let draft = Draft {
+            id: String::new(),
+            account_id: "local".to_string(),
+            to: "Bob <bob@example.test>".to_string(),
+            cc: "carol@example.test".to_string(),
+            bcc: String::new(),
+            subject: "SMTP flow".to_string(),
+            body: "Hello from a local test".to_string(),
+            in_reply_to: "<original@example.test>".to_string(),
+            references: vec!["<root@example.test>".to_string()],
+            is_reply: true,
+        };
+        let message = build_message(&account, &draft, draft.body.clone()).unwrap();
+        let raw = String::from_utf8(message.formatted()).unwrap();
+        assert!(raw.contains("From: Alice <alice@example.test>"));
+        assert!(raw.contains("To: bob@example.test"), "{raw}");
+        assert!(raw.contains("Cc: carol@example.test"));
+        assert!(raw.contains("Subject: SMTP flow"));
+        assert!(raw.contains("In-Reply-To: <original@example.test>"));
+        assert!(raw.contains("References: <root@example.test>"));
+        assert!(raw.contains("Hello from a local test"));
     }
 }

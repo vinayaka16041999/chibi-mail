@@ -1,91 +1,114 @@
-use egui::{Context, RichText, Stroke, Ui};
+use egui::{Context, RichText};
 
 use crate::app::ChibiApp;
-use crate::ui::theme;
 
-/// A form row with a fixed-width quiet label, so every field lines up like a
-/// printed letter rather than a ragged form.
-fn field_row(ui: &mut Ui, c: &theme::Colors, label: &str, value: &mut String, hint: &str) {
-    ui.horizontal(|ui| {
-        let (lr, _) = ui.allocate_exact_size(egui::vec2(52.0, 18.0), egui::Sense::hover());
-        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(lr));
-        child.vertical_centered(|ui| {
-            ui.label(RichText::new(label).color(c.muted).size(13.0));
-        });
-        ui.add(
-            egui::TextEdit::singleline(value)
-                .hint_text(hint)
-                .desired_width(f32::INFINITY),
-        );
-    });
-}
+use super::{theme, widgets};
 
-/// Compose overlay: a "letter card" window — warm paper, one teal-ink accent
-/// on the single primary action (Send).
 pub fn show(ctx: &Context, app: &mut ChibiApp) {
+    let palette = theme::Palette::for_theme(app.appearance);
     let mut open = app.compose_open;
-    let title = if app.compose.is_reply {
+    let mut send_requested = false;
+    let mut save_requested = false;
+    let mut discard_requested = false;
+    let title = if app.compose.subject.starts_with("Re:") {
         "Reply"
+    } else if app.compose.subject.starts_with("Fwd:") {
+        "Forward"
     } else {
         "New message"
     };
-    let colors = theme::Colors::for_theme(app.dark);
 
     egui::Window::new(title)
         .open(&mut open)
         .resizable(true)
-        .default_width(640.0)
-        .default_height(560.0)
+        .default_width(680.0)
+        .default_height(580.0)
+        .min_width(480.0)
+        .min_height(420.0)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .collapsible(false)
         .show(ctx, |ui| {
-            field_row(ui, &colors, "To", &mut app.compose.to, "recipient@example.com");
-            ui.add_space(6.0);
-            field_row(ui, &colors, "Subject", &mut app.compose.subject, "Subject");
+            ui.set_max_width(620.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(if app.live { "Live SMTP" } else { "Local draft" })
+                        .color(palette.accent_strong)
+                        .size(12.0),
+                );
+                ui.label(
+                    RichText::new(if app.live {
+                        "Authenticated account"
+                    } else {
+                        "No email will be sent"
+                    })
+                    .color(palette.muted)
+                    .size(12.0),
+                );
+            });
+            ui.add_space(16.0);
 
-            ui.add_space(10.0);
-            ui.separator();
-            ui.add_space(10.0);
-
-            // --- body: the letter itself ---
+            ui.label(RichText::new("To").color(palette.muted).size(12.0));
+            ui.add(
+                egui::TextEdit::singleline(&mut app.compose.to)
+                    .hint_text("person@example.test")
+                    .desired_width(f32::INFINITY)
+                    .text_color(palette.text),
+            );
+            ui.add_space(12.0);
+            ui.label(RichText::new("Subject").color(palette.muted).size(12.0));
+            ui.add(
+                egui::TextEdit::singleline(&mut app.compose.subject)
+                    .hint_text("What is this about?")
+                    .desired_width(f32::INFINITY)
+                    .text_color(palette.text),
+            );
+            ui.add_space(16.0);
+            ui.label(RichText::new("Message").color(palette.muted).size(12.0));
             egui::ScrollArea::vertical()
-                .max_height(340.0)
+                .max_height(280.0)
                 .show(ui, |ui| {
                     ui.add(
                         egui::TextEdit::multiline(&mut app.compose.body)
+                            .hint_text("Write something thoughtful…")
                             .desired_width(f32::INFINITY)
-                            .desired_rows(14),
+                            .desired_rows(12)
+                            .text_color(palette.text),
                     );
                 });
 
-            ui.add_space(10.0);
+            if let Some(error) = app.compose_error.clone() {
+                ui.add_space(8.0);
+                ui.label(RichText::new(error).color(palette.danger).size(12.0));
+            }
+            ui.add_space(16.0);
             ui.separator();
-            ui.add_space(10.0);
-
-            // --- footer: one primary action, quiet secondary/tertiary ---
+            ui.add_space(12.0);
             ui.horizontal(|ui| {
-                let send =
-                    egui::Button::new(RichText::new("Send").strong().color(theme::ON_ACCENT))
-                        .fill(colors.accent)
-                        .stroke(Stroke::NONE)
-                        .min_size(egui::vec2(72.0, 0.0));
-                if ui.add(send).clicked() {
-                    app.send_draft();
+                if widgets::button(
+                    ui,
+                    if app.live { "Send" } else { "Send demo" },
+                    &palette,
+                    widgets::ButtonKind::Primary,
+                ) {
+                    send_requested = true;
                 }
-
-                ui.add_space(4.0);
-                if ui.button("Save draft").clicked() {
-                    app.save_draft();
+                ui.add_space(8.0);
+                if widgets::button(ui, "Save draft", &palette, widgets::ButtonKind::Secondary) {
+                    save_requested = true;
                 }
-
-                // Discard: quietest, pushed to the far right.
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button(RichText::new("Discard").weak()).clicked() {
-                        app.compose_open = false;
+                    if widgets::button(ui, "Cancel", &palette, widgets::ButtonKind::Ghost) {
+                        discard_requested = true;
                     }
                 });
             });
         });
-
     app.compose_open = open;
+    if send_requested {
+        app.send_compose();
+    } else if save_requested {
+        app.save_compose_draft();
+    } else if discard_requested {
+        app.discard_compose();
+    }
 }

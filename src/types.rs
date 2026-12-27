@@ -11,14 +11,6 @@ pub enum Provider {
 }
 
 impl Provider {
-    pub fn id(&self) -> &'static str {
-        match self {
-            Provider::Gmail => "gmail",
-            Provider::Outlook => "outlook",
-            Provider::Custom => "custom",
-        }
-    }
-
     pub fn label(&self) -> &'static str {
         match self {
             Provider::Gmail => "Gmail",

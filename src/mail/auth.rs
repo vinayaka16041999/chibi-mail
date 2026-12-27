@@ -237,13 +237,11 @@ async fn run_callback_server(
         .map_err(|e| MailError::Auth(format!("cannot bind loopback port {REDIRECT_PORT}: {e}")))?;
 
     // Wait for the OAuth redirect (with a 5-minute timeout).
-    let (mut stream, _peer) = tokio::time::timeout(
-        std::time::Duration::from_secs(300),
-        listener.accept(),
-    )
-    .await
-    .map_err(|_| MailError::Auth("OAuth login timed out (5 minutes)".to_string()))?
-    .map_err(|e| MailError::Auth(format!("loopback accept failed: {e}")))?;
+    let (mut stream, _peer) =
+        tokio::time::timeout(std::time::Duration::from_secs(300), listener.accept())
+            .await
+            .map_err(|_| MailError::Auth("OAuth login timed out (5 minutes)".to_string()))?
+            .map_err(|e| MailError::Auth(format!("loopback accept failed: {e}")))?;
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -257,15 +255,11 @@ async fn run_callback_server(
 
     // Parse the first line: GET /callback?code=...&state=... HTTP/1.1
     let first_line = request.lines().next().unwrap_or("");
-    let path = first_line
-        .split(' ')
-        .nth(1)
-        .unwrap_or("/");
+    let path = first_line.split(' ').nth(1).unwrap_or("/");
 
     // Extract the `code` query parameter.
-    let code = extract_query_param(path, "code").ok_or_else(|| {
-        MailError::Auth(format!("no code parameter in callback: {path}"))
-    })?;
+    let code = extract_query_param(path, "code")
+        .ok_or_else(|| MailError::Auth(format!("no code parameter in callback: {path}")))?;
     eprintln!("[chibi-mail] callback received; code extracted");
 
     // Send a success response to the browser.
@@ -281,11 +275,16 @@ async fn run_callback_server(
 
     // Exchange the authorization code for tokens.
     let cfg = provider_oauth_config(&provider);
-    let client_secret = resolve_client_secret(&provider);
+    let client_secret = resolve_client_secret_for_state(&state, &provider);
     eprintln!("[chibi-mail] exchanging code for tokens…");
-    let tokens =
-        exchange_code_for_tokens(cfg.token_url, &client_id, &client_secret, &code, &code_verifier)
-            .await?;
+    let tokens = exchange_code_for_tokens(
+        cfg.token_url,
+        &client_id,
+        &client_secret,
+        &code,
+        &code_verifier,
+    )
+    .await?;
     eprintln!("[chibi-mail] token exchange ok");
 
     // Build the account.
@@ -386,17 +385,21 @@ pub fn resolve_client_id(provider: &Provider) -> String {
             return v;
         }
     }
-    if let Ok(cfg) = crate::config::Config::load() {
-        if let Some(id) = cfg.settings.oauth_client_id {
+    provider
+        .defaults()
+        .oauth_client_id
+        .unwrap_or_else(|| String::from(""))
+}
+
+pub fn resolve_client_id_for_state(state: &AppState, provider: &Provider) -> String {
+    if let Ok(cfg) = state.config.lock() {
+        if let Some(id) = cfg.settings.oauth_client_id.clone() {
             if !id.is_empty() {
                 return id;
             }
         }
     }
-    provider
-        .defaults()
-        .oauth_client_id
-        .unwrap_or_else(|| String::from(""))
+    resolve_client_id(provider)
 }
 
 /// The client secret the token endpoint requires for this client. Desktop
@@ -412,14 +415,18 @@ pub fn resolve_client_secret(provider: &Provider) -> String {
             return v;
         }
     }
-    if let Ok(cfg) = crate::config::Config::load() {
-        if let Some(s) = cfg.settings.oauth_client_secret {
-            if !s.is_empty() {
-                return s;
+    String::new()
+}
+
+pub fn resolve_client_secret_for_state(state: &AppState, provider: &Provider) -> String {
+    if let Ok(cfg) = state.config.lock() {
+        if let Some(secret) = cfg.settings.oauth_client_secret.clone() {
+            if !secret.is_empty() {
+                return secret;
             }
         }
     }
-    String::new()
+    resolve_client_secret(provider)
 }
 
 /// Start the OAuth2 PKCE login for a provider.
@@ -505,7 +512,7 @@ pub async fn refresh_access_token(state: &AppState, account: &Account) -> Result
         .as_deref()
         .ok_or_else(|| MailError::Auth("no refresh token available".to_string()))?;
 
-    let client_id = resolve_client_id(&account.provider);
+    let client_id = resolve_client_id_for_state(state, &account.provider);
 
     let cfg = provider_oauth_config(&account.provider);
     let tokens = match refresh_token_request(cfg.token_url, &client_id, refresh_tok).await {

@@ -1,68 +1,61 @@
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
 use tokio::runtime::Runtime;
 
 use crate::config::Config;
+use crate::error::{MailError, Result};
 use crate::mail::db::Db;
-use crate::types::Account;
 
-/// Events a background mail task sends back to the UI thread.
-/// The egui update loop drains these with `try_recv` every frame.
 #[derive(Debug, Clone)]
 pub enum UiEvent {
-    /// Account list changed (added/removed/edited).
-    AccountsChanged,
     Mailboxes(Vec<crate::types::Mailbox>),
-    Messages(Vec<crate::types::MessageSummary>),
+    MessagesFor(String, Vec<crate::types::MessageSummary>),
     Message(Box<crate::types::Message>),
     SendOk,
     SendErr(String),
-    AuthOk(Account),
+    AuthOk(crate::types::Account),
     AuthErr(String),
     SyncDone,
     SyncErr(String),
-    /// A transient status line (e.g. "Signing in…", "Syncing…").
     Status(String),
     Error(String),
 }
 
-/// Shared state handed to background tasks. Cloned into every spawned job.
 pub struct AppState {
     pub config: Arc<Mutex<Config>>,
     pub db: Arc<Mutex<Db>>,
     pub runtime: Runtime,
     pub tx: Sender<UiEvent>,
+    pub config_path: PathBuf,
+    pub db_path: PathBuf,
 }
 
 impl AppState {
-    /// Build the shared state plus the receiver the UI loop drains.
-    pub fn bootstrap() -> (Arc<AppState>, Receiver<UiEvent>) {
+    pub fn bootstrap_live(
+        config_path: PathBuf,
+        db_path: PathBuf,
+    ) -> Result<(Arc<AppState>, Receiver<UiEvent>)> {
+        if let Some(parent) = db_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let config = Config::load_from(&config_path)?;
+        let db = Db::open(&db_path)?;
+        let runtime = Runtime::new()
+            .map_err(|e| MailError::Other(format!("failed to create tokio runtime: {e}")))?;
         let (tx, rx) = mpsc::channel();
-
-        let config = Arc::new(Mutex::new(Config::load().unwrap_or_default()));
-
-        let db = match Db::open(&Config::db_path()) {
-            Ok(db) => db,
-            Err(e) => {
-                eprintln!("chibi-mail: db open failed ({e}), using memory db");
-                Db::in_memory().expect("in-memory db")
-            }
-        };
-        let db = Arc::new(Mutex::new(db));
-
-        let runtime = Runtime::new().expect("failed to create tokio runtime");
-
-        let state = Arc::new(AppState {
-            config,
-            db,
+        let state = Arc::new(Self {
+            config: Arc::new(Mutex::new(config)),
+            db: Arc::new(Mutex::new(db)),
             runtime,
             tx,
+            config_path,
+            db_path,
         });
-        (state, rx)
+        Ok((state, rx))
     }
 
-    /// Spawn a future on the shared runtime.
     pub fn spawn<F>(&self, f: F)
     where
         F: std::future::Future<Output = ()> + Send + 'static,

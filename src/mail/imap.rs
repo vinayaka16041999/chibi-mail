@@ -127,7 +127,9 @@ fn parse_summary(
     let parsed = mime::parse(header_bytes)?;
 
     let unread = !flags.iter().any(|f| matches!(f, imap::types::Flag::Seen));
-    let flagged = flags.iter().any(|f| matches!(f, imap::types::Flag::Flagged));
+    let flagged = flags
+        .iter()
+        .any(|f| matches!(f, imap::types::Flag::Flagged));
 
     Ok(MessageSummary {
         uid,
@@ -161,11 +163,10 @@ pub async fn list_mailboxes(state: Arc<AppState>, account_id: String) -> Result<
                 let path = name.name().to_string();
 
                 // Best-effort status query; ignore errors.
-                let (unread, total) =
-                    match session.status(&path, "(MESSAGES UNSEEN)") {
-                        Ok(mb) => (mb.unseen.unwrap_or(0), mb.exists),
-                        Err(_) => (0, 0),
-                    };
+                let (unread, total) = match session.status(&path, "(MESSAGES UNSEEN)") {
+                    Ok(mb) => (mb.unseen.unwrap_or(0), mb.exists),
+                    Err(_) => (0, 0),
+                };
 
                 mailboxes.push(Mailbox {
                     name: display_name(&path),
@@ -231,12 +232,10 @@ pub async fn list_messages(
                 .collect::<Vec<_>>()
                 .join(",");
 
-            let fetches = session
-                .uid_fetch(&uid_set, "RFC822.HEADER")
-                .map_err(|e| {
-                    eprintln!("[chibi-mail] uid_fetch err: {e:?}");
-                    MailError::Imap(format!("FETCH headers: {e}"))
-                })?;
+            let fetches = session.uid_fetch(&uid_set, "RFC822.HEADER").map_err(|e| {
+                eprintln!("[chibi-mail] uid_fetch err: {e:?}");
+                MailError::Imap(format!("FETCH headers: {e}"))
+            })?;
 
             let mut summaries = Vec::new();
             for fetch in fetches.iter() {
@@ -285,6 +284,7 @@ pub async fn fetch_message(
                 .ok_or_else(|| MailError::Imap(format!("no body for {uid}")))?;
 
             let parsed = mime::parse(body)?;
+            debug_assert!(parsed.has_attachment || parsed.attachments.is_empty());
 
             let unread = !fetch
                 .flags()
@@ -408,6 +408,7 @@ pub async fn move_message(
 }
 
 /// Delete a message (mark as deleted + expunge).
+#[allow(dead_code)]
 pub async fn delete_message(
     state: Arc<AppState>,
     account_id: String,
@@ -443,7 +444,11 @@ pub async fn delete_message(
 /// Search for messages matching a query.
 ///
 /// Searches in INBOX and returns up to 50 most recent matches.
-pub async fn search(state: Arc<AppState>, account_id: String, query: String) -> Result<Vec<MessageSummary>> {
+pub async fn search(
+    state: Arc<AppState>,
+    account_id: String,
+    query: String,
+) -> Result<Vec<MessageSummary>> {
     let account = load_account(&state, &account_id)?;
     let token = auth::valid_token(&state, &account).await?;
 
@@ -475,12 +480,10 @@ pub async fn search(state: Arc<AppState>, account_id: String, query: String) -> 
                 .collect::<Vec<_>>()
                 .join(",");
 
-            let fetches = session
-                .uid_fetch(&uid_set, "RFC822.HEADER")
-                .map_err(|e| {
-                    eprintln!("[chibi-mail] uid_fetch err: {e:?}");
-                    MailError::Imap(format!("FETCH headers: {e}"))
-                })?;
+            let fetches = session.uid_fetch(&uid_set, "RFC822.HEADER").map_err(|e| {
+                eprintln!("[chibi-mail] uid_fetch err: {e:?}");
+                MailError::Imap(format!("FETCH headers: {e}"))
+            })?;
 
             let mut summaries = Vec::new();
             for fetch in fetches.iter() {
@@ -502,6 +505,7 @@ pub async fn search(state: Arc<AppState>, account_id: String, query: String) -> 
 ///
 /// For v1, this is a simple validation: connect, auth, select INBOX, noop.
 /// Future versions can cache messages in the local database.
+#[allow(dead_code)]
 pub async fn sync(state: Arc<AppState>, account_id: String) -> Result<()> {
     let account = load_account(&state, &account_id)?;
     let token = auth::valid_token(&state, &account).await?;

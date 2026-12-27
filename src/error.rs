@@ -2,8 +2,6 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum MailError {
-    #[error("network error: {0}")]
-    Network(String),
     #[error("authentication failed: {0}")]
     Auth(String),
     #[error("IMAP error: {0}")]

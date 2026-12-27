@@ -1,450 +1,827 @@
+use std::collections::HashMap;
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 
 use crate::mail;
-use crate::state::{AppState, UiEvent};
-use crate::types::{
-    Account, AccountView, AuthKind, Draft, Mailbox, Message, MessageSummary, Provider,
+use crate::mail_backend::{
+    message_to_workspace, spawn_list_messages, summary_to_workspace, LiveMessageRef,
 };
+use crate::state::{AppState, UiEvent};
+use crate::types::{AccountView, Mailbox, MailboxRole, Provider};
+use crate::ui::{compose, message_list, reading_pane, settings, sidebar, theme, top_bar};
+use crate::workspace::{Draft, Folder, Workspace};
 
-#[derive(PartialEq, Clone, Copy, Debug)]
-pub enum View {
-    Mail,
-}
-
-/// The whole application: UI state + a handle to the shared async backend.
 pub struct ChibiApp {
-    state: Arc<AppState>,
-    rx: Receiver<UiEvent>,
-
-    // --- account / mailbox / message state ---
-    pub accounts: Vec<AccountView>,
-    pub selected_account: Option<String>,
-    pub mailboxes: Vec<Mailbox>,
-    pub selected_mailbox: Option<usize>,
-    pub messages: Vec<MessageSummary>,
-    pub selected_message: Option<usize>,
-    pub current_message: Option<Message>,
-
-    // --- compose ---
+    pub workspace: Workspace,
+    pub appearance: theme::Theme,
     pub compose_open: bool,
     pub compose: Draft,
-
-    // --- overlays ---
-    pub show_settings: bool,
+    pub compose_error: Option<String>,
+    pub settings_open: bool,
+    pub narrow_reader: bool,
+    pub toast: Option<String>,
+    toast_until: Option<Instant>,
+    pub live: bool,
+    live_state: Option<Arc<AppState>>,
+    live_rx: Option<Receiver<UiEvent>>,
+    pub live_accounts: Vec<AccountView>,
+    pub live_account_id: Option<String>,
+    pub live_mailboxes: Vec<Mailbox>,
+    live_index: HashMap<String, LiveMessageRef>,
+    live_initialized: bool,
+    pub live_status: String,
     pub show_add_account: bool,
-
-    // --- add-account form ---
     pub new_account_provider: Provider,
     pub new_account_email: String,
     pub new_imap_host: String,
     pub new_smtp_host: String,
     pub new_password: String,
     pub auth_status: String,
-
-    // --- misc UI ---
-    pub search_query: String,
-    pub dark: bool,
-    pub status: String,
 }
 
 impl ChibiApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        std::panic::set_hook(Box::new(|info| {
-            eprintln!("[chibi-mail] PANIC: {info}");
-        }));
-        crate::ui::theme::apply(&cc.egui_ctx, false);
-
-        let (state, rx) = AppState::bootstrap();
-        let mut app = Self {
-            state: state.clone(),
-            rx,
-            accounts: Vec::new(),
-            selected_account: None,
-            mailboxes: Vec::new(),
-            selected_mailbox: None,
-            messages: Vec::new(),
-            selected_message: None,
-            current_message: None,
+    fn base() -> Self {
+        Self {
+            workspace: Workspace::demo(),
+            appearance: theme::Theme::Light,
             compose_open: false,
             compose: Draft::default(),
-            show_settings: false,
+            compose_error: None,
+            settings_open: false,
+            narrow_reader: false,
+            toast: None,
+            toast_until: None,
+            live: false,
+            live_state: None,
+            live_rx: None,
+            live_accounts: Vec::new(),
+            live_account_id: None,
+            live_mailboxes: Vec::new(),
+            live_index: HashMap::new(),
+            live_initialized: false,
+            live_status: String::new(),
             show_add_account: false,
-            new_account_provider: Provider::Gmail,
+            new_account_provider: Provider::Custom,
             new_account_email: String::new(),
             new_imap_host: String::new(),
             new_smtp_host: String::new(),
             new_password: String::new(),
             auth_status: String::new(),
-            search_query: String::new(),
-            dark: false,
-            status: String::new(),
-        };
-        app.refresh_accounts();
-        eprintln!(
-            "[chibi-mail] new(): {} accounts, selected={:?}",
-            app.accounts.len(),
-            app.selected_account
-        );
-        if app.selected_account.is_some() {
-            app.refresh_mailboxes();
+        }
+    }
+
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let mut app = Self::base();
+        app.workspace.selected_id = Some("maya-week".to_string());
+        theme::apply(&cc.egui_ctx, app.appearance);
+        app
+    }
+
+    pub fn new_live(
+        cc: &eframe::CreationContext<'_>,
+        config_path: std::path::PathBuf,
+        db_path: std::path::PathBuf,
+    ) -> Self {
+        let mut app = Self::base();
+        app.live = true;
+        app.workspace = Workspace::with_messages(Vec::new());
+        app.live_status = "Loading live mail…".to_string();
+        theme::apply(&cc.egui_ctx, app.appearance);
+        match AppState::bootstrap_live(config_path, db_path) {
+            Ok((state, rx)) => {
+                app.live_state = Some(state);
+                app.live_rx = Some(rx);
+                app.refresh_live_accounts();
+            }
+            Err(error) => {
+                app.live_status = format!("Live mail unavailable: {error}");
+                app.toast = Some(app.live_status.clone());
+            }
         }
         app
     }
 
-    // ------------------------------------------------------------------
-    // Account / mailbox / message actions
-    // ------------------------------------------------------------------
+    pub fn live_account_label(&self) -> String {
+        self.live_accounts
+            .iter()
+            .find(|account| Some(account.id.as_str()) == self.live_account_id.as_deref())
+            .map(|account| account.email.clone())
+            .unwrap_or_else(|| "No live account".to_string())
+    }
 
-    pub fn refresh_accounts(&mut self) {
-        self.accounts = mail::accounts::list(&self.state).unwrap_or_default();
-        if self.selected_account.is_none() {
-            self.selected_account = self.accounts.first().map(|a| a.id.clone());
+    pub fn live_db_path(&self) -> String {
+        self.live_state
+            .as_ref()
+            .map(|state| state.db_path.display().to_string())
+            .unwrap_or_else(|| "Unavailable".to_string())
+    }
+
+    fn refresh_live_accounts(&mut self) {
+        let Some(state) = self.live_state.clone() else {
+            return;
+        };
+        match mail::accounts::list(&state) {
+            Ok(accounts) => {
+                self.live_accounts = accounts;
+                if self.live_account_id.is_none() {
+                    self.live_account_id =
+                        self.live_accounts.first().map(|account| account.id.clone());
+                }
+                self.live_status = if self.live_accounts.is_empty() {
+                    "No accounts configured · add one in Settings".to_string()
+                } else {
+                    "Live mail · isolated profile".to_string()
+                };
+                if self.live_account_id.is_some() {
+                    self.refresh_live_mailboxes();
+                }
+            }
+            Err(error) => self.live_status = format!("Account error: {error}"),
         }
     }
 
-    pub fn refresh_mailboxes(&mut self) {
-        let Some(acct_id) = self.selected_account.clone() else {
-            self.mailboxes = Vec::new();
+    pub fn select_live_account(&mut self, account_id: String) {
+        self.live_account_id = Some(account_id);
+        self.live_mailboxes.clear();
+        self.live_index.clear();
+        self.workspace.messages.clear();
+        self.workspace.selected_id = None;
+        self.live_initialized = false;
+        self.refresh_live_mailboxes();
+    }
+
+    fn refresh_live_mailboxes(&mut self) {
+        let (Some(state), Some(account_id)) =
+            (self.live_state.clone(), self.live_account_id.clone())
+        else {
             return;
         };
-        let tx = self.state.tx.clone();
-        let state = self.state.clone();
-        self.state.spawn(async move {
-            match mail::imap::list_mailboxes(state, acct_id).await {
-                Ok(mbs) => {
-                    eprintln!("[chibi-mail] sending Mailboxes({})", mbs.len());
-                    let _ = tx.send(UiEvent::Mailboxes(mbs));
+        if std::env::var_os("CHIBI_MAIL_OFFLINE").is_some() {
+            let mailboxes = [
+                ("INBOX", MailboxRole::Inbox),
+                ("Sent", MailboxRole::Sent),
+                ("Drafts", MailboxRole::Drafts),
+                ("Archive", MailboxRole::Archive),
+                ("Trash", MailboxRole::Trash),
+            ]
+            .into_iter()
+            .map(|(path, role)| Mailbox {
+                path: path.to_string(),
+                name: path.to_string(),
+                role,
+                unread: 0,
+                total: 0,
+            })
+            .collect();
+            let _ = state.tx.send(UiEvent::Mailboxes(mailboxes));
+            return;
+        }
+        let tx = state.tx.clone();
+        let task_state = state.clone();
+        state.spawn(async move {
+            match mail::imap::list_mailboxes(task_state.clone(), account_id).await {
+                Ok(mailboxes) => {
+                    let _ = tx.send(UiEvent::Mailboxes(mailboxes));
                 }
-                Err(e) => {
-                    let _ = tx.send(UiEvent::Error(e.to_string()));
+                Err(error) => {
+                    let _ = tx.send(UiEvent::Error(error.to_string()));
                 }
             }
         });
     }
 
-    pub fn select_mailbox(&mut self, idx: usize) {
-        self.selected_mailbox = Some(idx);
-        self.selected_message = None;
-        self.current_message = None;
-        self.messages = Vec::new();
-
-        let Some(acct_id) = self.selected_account.clone() else {
+    fn load_live_folder(&mut self) {
+        let (Some(state), Some(account_id)) =
+            (self.live_state.clone(), self.live_account_id.clone())
+        else {
             return;
         };
-        let Some(mb) = self.mailboxes.get(idx) else {
-            return;
-        };
-        let mb_path = mb.path.clone();
-
-        let tx = self.state.tx.clone();
-        let state = self.state.clone();
-        self.state.spawn(async move {
-            match mail::imap::list_messages(state, acct_id, mb_path, 50, 0).await {
-                Ok(msgs) => {
-                    let _ = tx.send(UiEvent::Messages(msgs));
-                }
-                Err(e) => {
-                    let _ = tx.send(UiEvent::Error(e.to_string()));
-                }
-            }
-        });
+        let folder = self.workspace.folder;
+        let mailboxes = self.live_mailboxes.clone();
+        spawn_list_messages(state, account_id, mailboxes, folder);
     }
 
-    pub fn select_message(&mut self, idx: usize) {
-        self.selected_message = Some(idx);
-        let Some(acct_id) = self.selected_account.clone() else {
+    pub fn search_live(&mut self) {
+        if !self.live {
             return;
-        };
-        let Some(m) = self.messages.get(idx) else {
-            return;
-        };
-        let uid = m.uid;
-        let mb = m.mailbox.clone();
-
-        let tx = self.state.tx.clone();
-        let state = self.state.clone();
-        self.state.spawn(async move {
-            match mail::imap::fetch_message(state, acct_id, mb, uid).await {
-                Ok(msg) => {
-                    eprintln!("[chibi-mail] fetch_message ok: {}", msg.subject);
-                    let _ = tx.send(UiEvent::Message(Box::new(msg)));
-                }
-                Err(e) => {
-                    eprintln!("[chibi-mail] fetch_message err: {e}");
-                    let _ = tx.send(UiEvent::Error(e.to_string()));
-                }
-            }
-        });
-    }
-
-    pub fn run_search(&mut self) {
-        let query = self.search_query.trim().to_string();
+        }
+        let query = self.workspace.search.trim().to_string();
         if query.is_empty() {
+            self.load_live_folder();
             return;
         }
-        let Some(acct_id) = self.selected_account.clone() else {
-            return;
-        };
-        let tx = self.state.tx.clone();
-        let state = self.state.clone();
-        self.state.spawn(async move {
-            match mail::imap::search(state, acct_id, query).await {
-                Ok(msgs) => {
-                    let _ = tx.send(UiEvent::Messages(msgs));
-                }
-                Err(e) => {
-                    let _ = tx.send(UiEvent::Error(e.to_string()));
-                }
-            }
-        });
-    }
-
-    pub fn toggle_read(&mut self, idx: usize, read: bool) {
-        let Some(acct_id) = self.selected_account.clone() else {
-            return;
-        };
-        let Some(m) = self.messages.get(idx) else {
-            return;
-        };
-        let uid = m.uid;
-        let mb = m.mailbox.clone();
-        let tx = self.state.tx.clone();
-        let state = self.state.clone();
-        self.state.spawn(async move {
-            let _ = mail::imap::set_flag(state, acct_id, mb, uid, "Seen", !read)
-                .await
-                .map(|_| tx.send(UiEvent::SyncDone));
-        });
-    }
-
-    pub fn toggle_flag(&mut self, idx: usize, flagged: bool) {
-        let Some(acct_id) = self.selected_account.clone() else {
-            return;
-        };
-        let Some(m) = self.messages.get(idx) else {
-            return;
-        };
-        let uid = m.uid;
-        let mb = m.mailbox.clone();
-        let tx = self.state.tx.clone();
-        let state = self.state.clone();
-        self.state.spawn(async move {
-            let _ = mail::imap::set_flag(state, acct_id, mb, uid, "Flagged", !flagged)
-                .await
-                .map(|_| tx.send(UiEvent::SyncDone));
-        });
-    }
-
-    pub fn archive_selected(&mut self) {
-        let Some(acct_id) = self.selected_account.clone() else {
-            return;
-        };
-        let Some(m) = self.messages.get(self.selected_message.unwrap_or(0)) else {
-            return;
-        };
-        let uid = m.uid;
-        let from = m.mailbox.clone();
-        // Archive target: the account's Archive folder. Never fall back to
-        // INBOX — that would move the message straight back into the inbox.
-        let Some(to) = self
-            .mailboxes
-            .iter()
-            .find(|mb| matches!(mb.role, crate::types::MailboxRole::Archive))
-            .map(|mb| mb.path.clone())
+        let (Some(state), Some(account_id)) =
+            (self.live_state.clone(), self.live_account_id.clone())
         else {
-            self.status = "No Archive folder for this account".to_string();
             return;
         };
-
-        let tx = self.state.tx.clone();
-        let state = self.state.clone();
-        self.state.spawn(async move {
-            match mail::imap::move_message(state, acct_id, uid, from, to).await {
-                Ok(()) => {
-                    let _ = tx.send(UiEvent::SyncDone);
+        if std::env::var_os("CHIBI_MAIL_OFFLINE").is_some() {
+            let result =
+                state
+                    .db
+                    .lock()
+                    .map_err(|error| error.to_string())
+                    .and_then(|connection| {
+                        connection
+                            .search(&account_id, &query, 50)
+                            .map_err(|error| error.to_string())
+                    });
+            match result {
+                Ok(summaries) => self.apply_live_summaries(summaries),
+                Err(error) => self.notify(error),
+            }
+            return;
+        }
+        if self.workspace.folder != Folder::Inbox {
+            return;
+        }
+        let folder = self.workspace.folder;
+        let tx = state.tx.clone();
+        let task_state = state.clone();
+        state.spawn(async move {
+            match mail::imap::search(task_state.clone(), account_id, query).await {
+                Ok(messages) => {
+                    let _ = tx.send(UiEvent::MessagesFor(folder.label().to_string(), messages));
                 }
-                Err(e) => {
-                    let _ = tx.send(UiEvent::Error(e.to_string()));
+                Err(error) => {
+                    let _ = tx.send(UiEvent::Error(error.to_string()));
                 }
             }
         });
     }
 
-    pub fn delete_selected(&mut self) {
-        let Some(acct_id) = self.selected_account.clone() else {
+    fn load_live_message(&mut self, id: &str) {
+        let Some(reference) = self.live_index.get(id).cloned() else {
             return;
         };
-        let Some(m) = self.messages.get(self.selected_message.unwrap_or(0)) else {
+        let Some(state) = self.live_state.clone() else {
             return;
         };
-        let uid = m.uid;
-        let from = m.mailbox.clone();
-        // Delete is a move to Trash so it stays recoverable — never a bare
-        // +FLAGS \Deleted + expunge that destroys the message permanently.
-        let Some(to) = self
-            .mailboxes
-            .iter()
-            .find(|mb| matches!(mb.role, crate::types::MailboxRole::Trash))
-            .map(|mb| mb.path.clone())
-        else {
-            self.status = "No Trash folder for this account".to_string();
+        if std::env::var_os("CHIBI_MAIL_OFFLINE").is_some() {
+            let result =
+                state
+                    .db
+                    .lock()
+                    .map_err(|error| error.to_string())
+                    .and_then(|connection| {
+                        connection
+                            .get_message(&reference.account_id, &reference.mailbox, reference.uid)
+                            .map_err(|error| error.to_string())
+                    });
+            match result {
+                Ok(Some(message)) => self.apply_live_message(message),
+                Ok(None) => {}
+                Err(error) => self.notify(error),
+            }
             return;
-        };
-
-        let tx = self.state.tx.clone();
-        let state = self.state.clone();
-        self.state.spawn(async move {
-            match mail::imap::move_message(state, acct_id, uid, from, to).await {
-                Ok(()) => {
-                    let _ = tx.send(UiEvent::SyncDone);
+        }
+        let tx = state.tx.clone();
+        let fetch_state = state.clone();
+        let flag_state = state.clone();
+        let account_id = reference.account_id.clone();
+        let mailbox = reference.mailbox.clone();
+        let uid = reference.uid;
+        state.spawn(async move {
+            let result = mail::imap::fetch_message(
+                fetch_state.clone(),
+                account_id.clone(),
+                mailbox.clone(),
+                uid,
+            )
+            .await;
+            if result.is_ok() {
+                let _ =
+                    mail::imap::set_flag(flag_state, account_id, mailbox, uid, "Seen", true).await;
+            }
+            match result {
+                Ok(message) => {
+                    let _ = tx.send(UiEvent::Message(Box::new(message)));
                 }
-                Err(e) => {
-                    let _ = tx.send(UiEvent::Error(e.to_string()));
+                Err(error) => {
+                    let _ = tx.send(UiEvent::Error(error.to_string()));
                 }
             }
         });
     }
 
-    // ------------------------------------------------------------------
-    // Compose
-    // ------------------------------------------------------------------
+    fn apply_live_summaries(&mut self, summaries: Vec<crate::types::MessageSummary>) {
+        let account_id = self.live_account_id.clone().unwrap_or_default();
+        self.live_index.clear();
+        let mut messages = Vec::new();
+        for summary in summaries {
+            if let Some(state) = self.live_state.clone() {
+                if let Ok(connection) = state.db.lock() {
+                    let _ = connection.upsert_message(&account_id, &summary, None, None);
+                }
+            }
+            let (message, reference) = summary_to_workspace(&summary, &account_id);
+            self.live_index.insert(message.id.clone(), reference);
+            messages.push(message);
+        }
+        self.workspace.messages = messages;
+        if self
+            .workspace
+            .selected_id
+            .as_ref()
+            .map(|id| {
+                !self
+                    .workspace
+                    .messages
+                    .iter()
+                    .any(|message| &message.id == id)
+            })
+            .unwrap_or(false)
+        {
+            self.workspace.selected_id = None;
+        }
+    }
+
+    fn apply_live_message(&mut self, message: crate::types::Message) {
+        let reference = self.live_index.iter().find_map(|(id, reference)| {
+            (reference.mailbox == message.mailbox && reference.uid == message.uid)
+                .then(|| id.clone())
+        });
+        let account_id = reference
+            .as_ref()
+            .and_then(|id| self.live_index.get(id))
+            .map(|reference| reference.account_id.clone())
+            .or_else(|| self.live_account_id.clone())
+            .unwrap_or_default();
+        if let Some(state) = self.live_state.clone() {
+            if let Ok(connection) = state.db.lock() {
+                let _ = connection.upsert_full_message(&account_id, &message);
+            }
+        }
+        let (updated, reference) = message_to_workspace(&message, &account_id);
+        self.live_index.insert(updated.id.clone(), reference);
+        if let Some(existing) = self
+            .workspace
+            .messages
+            .iter_mut()
+            .find(|existing| existing.id == updated.id)
+        {
+            *existing = updated;
+        }
+    }
+
+    fn drain_live_events(&mut self) {
+        let events = self
+            .live_rx
+            .as_mut()
+            .map(|receiver| receiver.try_iter().collect::<Vec<_>>())
+            .unwrap_or_default();
+        for event in events {
+            match event {
+                UiEvent::Mailboxes(mailboxes) => {
+                    self.live_mailboxes = mailboxes;
+                    if !self.live_initialized {
+                        self.live_initialized = true;
+                        self.load_live_folder();
+                    }
+                }
+                UiEvent::MessagesFor(folder, messages) => {
+                    if self.workspace.folder.label() == folder {
+                        self.apply_live_summaries(messages);
+                    }
+                }
+                UiEvent::Message(message) => self.apply_live_message(*message),
+                UiEvent::SendOk => {
+                    self.compose_open = false;
+                    self.compose_error = None;
+                    self.notify("Message sent");
+                    self.workspace.set_folder(Folder::Sent);
+                    self.narrow_reader = false;
+                    self.load_live_folder();
+                }
+                UiEvent::SendErr(error) => {
+                    self.compose_error = Some(error.clone());
+                    self.live_status = format!("Send failed: {error}");
+                }
+                UiEvent::AuthOk(account) => {
+                    self.live_account_id = Some(account.id);
+                    self.show_add_account = false;
+                    self.auth_status.clear();
+                    self.refresh_live_accounts();
+                }
+                UiEvent::AuthErr(error) => {
+                    self.auth_status = format!("Sign-in failed: {error}");
+                }
+                UiEvent::SyncDone => self.load_live_folder(),
+                UiEvent::SyncErr(error) | UiEvent::Error(error) => {
+                    self.live_status = format!("Live mail: {error}");
+                    self.notify(error);
+                }
+                UiEvent::Status(status) => self.live_status = status,
+            }
+        }
+    }
+
+    pub fn set_folder(&mut self, folder: Folder) {
+        self.workspace.set_folder(folder);
+        self.narrow_reader = false;
+        if self.live {
+            self.load_live_folder();
+        }
+    }
+
+    pub fn select_message(&mut self, id: &str) {
+        self.workspace.open(id);
+        self.narrow_reader = true;
+        if self.live {
+            self.load_live_message(id);
+        }
+    }
 
     pub fn open_compose(&mut self) {
         self.compose = Draft::default();
-        if let Some(acct) = self.selected_account.clone() {
-            self.compose.account_id = acct;
-        }
+        self.compose_error = None;
         self.compose_open = true;
     }
 
     pub fn open_reply(&mut self, all: bool) {
-        let Some(msg) = self.current_message.clone() else {
+        let Some(message) = self.workspace.selected_message().cloned() else {
             return;
         };
-        let my_email = self
-            .accounts
-            .iter()
-            .find(|a| Some(a.id.as_str()) == self.selected_account.as_deref())
-            .map(|a| a.email.clone())
-            .unwrap_or_default();
-
-        // Reply-all gathers every human recipient (To + Cc), deduped and
-        // without our own address; a plain reply goes only to the sender.
-        let to = if all {
-            let mut parts: Vec<String> = Vec::new();
-            for field in [&msg.to, &msg.cc] {
-                for addr in field.split([',', ';']) {
-                    let a = addr.trim();
-                    if a.is_empty() || a.eq_ignore_ascii_case(&my_email) {
-                        continue;
-                    }
-                    if !parts.iter().any(|p| p.eq_ignore_ascii_case(a)) {
-                        parts.push(a.to_string());
-                    }
-                }
-            }
-            if parts.is_empty() {
-                msg.from_email.clone()
-            } else {
-                parts.join(", ")
-            }
+        let to = if all && !message.to.is_empty() {
+            format!("{}, {}", message.from_email, message.to)
         } else {
-            msg.from_email.clone()
+            message.from_email.clone()
         };
-
-        self.compose = Draft {
-            id: String::new(),
-            account_id: self.selected_account.clone().unwrap_or_default(),
-            to,
-            cc: String::new(),
-            bcc: String::new(),
-            subject: ensure_reply(&msg.subject),
-            body: format!("\n\n-------- Original message --------\nFrom: {}\nSubject: {}\n", msg.from_email, msg.subject),
-            in_reply_to: msg.message_id.clone(),
-            references: msg.references.clone(),
-            is_reply: true,
-        };
+        self.compose = Draft::new(
+            &to,
+            &ensure_reply(&message.subject),
+            &format!(
+                "\n\n---\nOriginal message from {}\n{}",
+                message.from_email, message.body
+            ),
+        );
+        self.compose_error = None;
         self.compose_open = true;
     }
 
     pub fn open_forward(&mut self) {
-        let Some(msg) = self.current_message.clone() else {
+        let Some(message) = self.workspace.selected_message().cloned() else {
             return;
         };
-        self.compose = Draft {
+        self.compose = Draft::new(
+            "",
+            &ensure_forward(&message.subject),
+            &format!(
+                "\n\n---\nForwarded message from {}\n{}",
+                message.from_email, message.body
+            ),
+        );
+        self.compose_error = None;
+        self.compose_open = true;
+    }
+
+    pub fn send_compose(&mut self) {
+        if self.live && std::env::var_os("CHIBI_MAIL_OFFLINE").is_some() {
+            self.compose_error = Some("Offline mode: SMTP sending is disabled".to_string());
+            return;
+        }
+        if !self.live {
+            match self.workspace.send_local(self.compose.clone()) {
+                Ok(id) => {
+                    self.compose_open = false;
+                    self.compose_error = None;
+                    self.workspace.set_folder(Folder::Sent);
+                    self.workspace.open(&id);
+                    self.narrow_reader = false;
+                    self.notify("Demo message saved locally — nothing was sent");
+                }
+                Err(error) => self.compose_error = Some(error),
+            }
+            return;
+        }
+
+        let Some(account_id) = self.live_account_id.clone() else {
+            self.compose_error = Some("Configure a live account first".to_string());
+            return;
+        };
+        let Some(state) = self.live_state.clone() else {
+            self.compose_error = Some("Live mail is unavailable".to_string());
+            return;
+        };
+        let draft = self.compose.clone();
+        let backend_draft = crate::types::Draft {
             id: String::new(),
-            account_id: self.selected_account.clone().unwrap_or_default(),
-            to: String::new(),
+            account_id,
+            to: draft.to,
             cc: String::new(),
             bcc: String::new(),
-            subject: ensure_fwd(&msg.subject),
-            body: format!("\n\n-------- Forwarded message --------\nFrom: {}\nSubject: {}\n", msg.from_email, msg.subject),
+            subject: draft.subject,
+            body: draft.body,
             in_reply_to: String::new(),
             references: Vec::new(),
             is_reply: false,
         };
-        self.compose_open = true;
-    }
-
-    pub fn send_draft(&mut self) {
-        let draft = self.compose.clone();
-        let tx = self.state.tx.clone();
-        let state = self.state.clone();
-        self.state.spawn(async move {
-            match mail::smtp::send(state, draft).await {
+        self.live_status = "Sending via SMTP…".to_string();
+        let tx = state.tx.clone();
+        let task_state = state.clone();
+        state.spawn(async move {
+            match mail::smtp::send(task_state, backend_draft).await {
                 Ok(()) => {
                     let _ = tx.send(UiEvent::SendOk);
                 }
-                Err(e) => {
-                    let _ = tx.send(UiEvent::SendErr(e.to_string()));
+                Err(error) => {
+                    let _ = tx.send(UiEvent::SendErr(error.to_string()));
                 }
             }
         });
     }
 
-    pub fn save_draft(&mut self) {
-        if self.compose.id.is_empty() {
-            self.compose.id = format!(
-                "d-{}",
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis())
-                    .unwrap_or(0)
-            );
+    pub fn save_compose_draft(&mut self) {
+        if !self.live {
+            match self.workspace.save_draft(self.compose.clone()) {
+                Ok(_) => {
+                    self.compose_open = false;
+                    self.compose_error = None;
+                    self.notify("Draft saved in this local workspace");
+                }
+                Err(error) => self.compose_error = Some(error),
+            }
+            return;
         }
+
+        let Some(account_id) = self.live_account_id.clone() else {
+            self.compose_error = Some("Configure a live account first".to_string());
+            return;
+        };
+        let Some(state) = self.live_state.clone() else {
+            self.compose_error = Some("Live mail is unavailable".to_string());
+            return;
+        };
         let draft = self.compose.clone();
-        let db = self.state.db.clone();
-        let tx = self.state.tx.clone();
-        // Persist off the UI thread: a background sync may hold the db lock.
-        std::thread::spawn(move || {
-            let result = match db.lock() {
-                Ok(conn) => conn.save_draft(&draft),
-                Err(e) => Err(crate::error::MailError::Other(e.to_string())),
-            };
-            match result {
-                Ok(()) => {
-                    let _ = tx.send(UiEvent::Status("Draft saved".to_string()));
-                }
-                Err(e) => {
-                    let _ = tx.send(UiEvent::Error(format!("Could not save draft: {e}")));
-                }
+        let backend_draft = crate::types::Draft {
+            id: format!("d-{}", chrono::Utc::now().timestamp_millis()),
+            account_id,
+            to: draft.to,
+            cc: String::new(),
+            bcc: String::new(),
+            subject: draft.subject,
+            body: draft.body,
+            in_reply_to: String::new(),
+            references: Vec::new(),
+            is_reply: false,
+        };
+        let result = state
+            .db
+            .lock()
+            .map_err(|error| error.to_string())
+            .and_then(|connection| {
+                connection
+                    .save_draft(&backend_draft)
+                    .map_err(|error| error.to_string())
+            });
+        match result {
+            Ok(()) => {
+                self.compose_open = false;
+                self.compose_error = None;
+                self.notify("Draft saved to the isolated SQLite database");
             }
-        });
-        self.compose_open = false;
+            Err(error) => self.compose_error = Some(error),
+        }
     }
 
-    // ------------------------------------------------------------------
-    // Add account (OAuth2)
-    // ------------------------------------------------------------------
+    pub fn discard_compose(&mut self) {
+        self.compose_open = false;
+        self.compose_error = None;
+    }
+
+    pub fn toggle_star_selected(&mut self) {
+        let Some(id) = self.workspace.selected_id.clone() else {
+            return;
+        };
+        let Some(message) = self
+            .workspace
+            .messages
+            .iter()
+            .find(|message| message.id == id)
+            .cloned()
+        else {
+            return;
+        };
+        if self.live {
+            let Some(reference) = self.live_index.get(&id).cloned() else {
+                return;
+            };
+            let Some(state) = self.live_state.clone() else {
+                return;
+            };
+            let new_value = !message.starred;
+            if std::env::var_os("CHIBI_MAIL_OFFLINE").is_some() {
+                if let Ok(connection) = state.db.lock() {
+                    let _ = connection.set_flag(
+                        &reference.account_id,
+                        &reference.mailbox,
+                        reference.uid,
+                        "flagged",
+                        new_value,
+                    );
+                }
+            } else {
+                let tx = state.tx.clone();
+                let task_state = state.clone();
+                state.spawn(async move {
+                    let _ = mail::imap::set_flag(
+                        task_state,
+                        reference.account_id,
+                        reference.mailbox,
+                        reference.uid,
+                        "Flagged",
+                        new_value,
+                    )
+                    .await
+                    .map(|_| {
+                        let _ = tx.send(UiEvent::SyncDone);
+                    });
+                });
+            }
+        }
+        self.workspace.toggle_star(&id);
+        self.notify(if message.starred {
+            "Removed from Starred"
+        } else {
+            "Added to Starred"
+        });
+    }
+
+    pub fn archive_selected(&mut self) {
+        self.move_selected(MailboxRole::Archive);
+    }
+
+    pub fn trash_selected(&mut self) {
+        self.move_selected(MailboxRole::Trash);
+    }
+
+    fn move_selected(&mut self, role: MailboxRole) {
+        let Some(id) = self.workspace.selected_id.clone() else {
+            return;
+        };
+        if self.live {
+            let Some(reference) = self.live_index.get(&id).cloned() else {
+                return;
+            };
+            let Some(target) = self
+                .live_mailboxes
+                .iter()
+                .find(|mailbox| mailbox.role == role)
+                .map(|mailbox| mailbox.path.clone())
+            else {
+                self.notify(if role == MailboxRole::Archive {
+                    "No Archive folder for this account"
+                } else {
+                    "No Trash folder for this account"
+                });
+                return;
+            };
+            let Some(state) = self.live_state.clone() else {
+                return;
+            };
+            if std::env::var_os("CHIBI_MAIL_OFFLINE").is_some() {
+                let result =
+                    state
+                        .db
+                        .lock()
+                        .map_err(|error| error.to_string())
+                        .and_then(|connection| {
+                            connection
+                                .move_message(
+                                    &reference.account_id,
+                                    &reference.mailbox,
+                                    reference.uid,
+                                    &target,
+                                )
+                                .map_err(|error| error.to_string())
+                        });
+                match result {
+                    Ok(()) => {
+                        if role == MailboxRole::Archive {
+                            self.workspace.archive(&id);
+                            self.notify("Moved to Archive");
+                        } else {
+                            self.workspace.trash(&id);
+                            self.notify("Moved to Trash");
+                        }
+                        self.narrow_reader = false;
+                    }
+                    Err(error) => self.notify(error),
+                }
+                return;
+            }
+            let tx = state.tx.clone();
+            let task_state = state.clone();
+            state.spawn(async move {
+                match mail::imap::move_message(
+                    task_state,
+                    reference.account_id,
+                    reference.uid,
+                    reference.mailbox,
+                    target,
+                )
+                .await
+                {
+                    Ok(()) => {
+                        let _ = tx.send(UiEvent::SyncDone);
+                    }
+                    Err(error) => {
+                        let _ = tx.send(UiEvent::Error(error.to_string()));
+                    }
+                }
+            });
+            self.notify(if role == MailboxRole::Archive {
+                "Moving to Archive"
+            } else {
+                "Moving to Trash"
+            });
+            return;
+        }
+
+        if role == MailboxRole::Archive {
+            self.workspace.archive(&id);
+            self.notify("Moved to Archive");
+        } else {
+            self.workspace.trash(&id);
+            self.notify("Moved to Trash");
+        }
+        self.narrow_reader = false;
+    }
+
+    pub fn toggle_read_selected(&mut self) {
+        let Some(id) = self.workspace.selected_id.clone() else {
+            return;
+        };
+        let Some(message) = self
+            .workspace
+            .messages
+            .iter()
+            .find(|message| message.id == id)
+            .cloned()
+        else {
+            return;
+        };
+        if self.live {
+            let Some(reference) = self.live_index.get(&id).cloned() else {
+                return;
+            };
+            let Some(state) = self.live_state.clone() else {
+                return;
+            };
+            let seen = message.unread;
+            if std::env::var_os("CHIBI_MAIL_OFFLINE").is_some() {
+                if let Ok(connection) = state.db.lock() {
+                    let _ = connection.set_flag(
+                        &reference.account_id,
+                        &reference.mailbox,
+                        reference.uid,
+                        "unread",
+                        !seen,
+                    );
+                }
+            } else {
+                let tx = state.tx.clone();
+                let task_state = state.clone();
+                state.spawn(async move {
+                    let _ = mail::imap::set_flag(
+                        task_state,
+                        reference.account_id,
+                        reference.mailbox,
+                        reference.uid,
+                        "Seen",
+                        seen,
+                    )
+                    .await
+                    .map(|_| {
+                        let _ = tx.send(UiEvent::SyncDone);
+                    });
+                });
+            }
+        }
+        self.workspace.toggle_read(&id);
+    }
+
+    pub fn reset_demo(&mut self) {
+        if self.live {
+            self.load_live_folder();
+            self.notify("Live mail refreshed");
+            return;
+        }
+        self.workspace = Workspace::demo();
+        self.workspace.selected_id = Some("maya-week".to_string());
+        self.settings_open = false;
+        self.narrow_reader = false;
+        self.notify("Synthetic workspace restored");
+    }
 
     pub fn start_add_account(&mut self) {
         let provider = self.new_account_provider;
         let email = self.new_account_email.trim().to_string();
         if email.is_empty() {
-            self.auth_status = "Enter an email address".into();
+            self.auth_status = "Enter an email address".to_string();
             return;
         }
         if provider == Provider::Custom {
@@ -452,259 +829,186 @@ impl ChibiApp {
             let smtp_host = self.new_smtp_host.trim().to_string();
             let password = self.new_password.clone();
             if imap_host.is_empty() || smtp_host.is_empty() || password.is_empty() {
-                self.auth_status = "Enter the IMAP host, SMTP host and password".into();
+                self.auth_status = "Enter IMAP host, SMTP host and password".to_string();
                 return;
             }
-            let id = format!(
-                "custom-{}",
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0)
-            );
-            let account = Account {
+            let id = format!("custom-{}", chrono::Utc::now().timestamp_millis());
+            let account = crate::types::Account {
                 id: id.clone(),
                 email: email.clone(),
-                display_name: email.clone(),
+                display_name: email,
                 provider: Provider::Custom,
                 imap_host,
                 imap_port: 993,
                 smtp_host,
                 smtp_port: 587,
-                auth: AuthKind::Password,
+                auth: crate::types::AuthKind::Password,
                 access_token: None,
                 refresh_token: None,
                 token_expiry: 0,
                 password: Some(password),
                 signature: String::new(),
             };
-            match mail::accounts::add(&self.state, account) {
+            let Some(state) = self.live_state.clone() else {
+                self.auth_status = "Live mail is unavailable".to_string();
+                return;
+            };
+            match mail::accounts::add(&state, account) {
                 Ok(()) => {
                     self.show_add_account = false;
                     self.auth_status.clear();
-                    self.refresh_accounts();
-                    self.selected_account = Some(id);
-                    self.refresh_mailboxes();
+                    self.live_account_id = Some(id);
+                    self.refresh_live_accounts();
                 }
-                Err(e) => {
-                    self.auth_status = format!("Could not add account: {e}");
-                }
+                Err(error) => self.auth_status = format!("Could not add account: {error}"),
             }
             return;
         }
-        let client_id = mail::auth::resolve_client_id(&provider);
-        let state = self.state.clone();
+
+        let Some(state) = self.live_state.clone() else {
+            self.auth_status = "Live mail is unavailable".to_string();
+            return;
+        };
+        let client_id = mail::auth::resolve_client_id_for_state(&state, &provider);
+        self.auth_status = "Opening browser…".to_string();
         let tx = state.tx.clone();
-        self.auth_status = "Opening browser…".into();
-        self.state.spawn(async move {
-            match mail::auth::begin_login(state, provider, email, client_id).await {
+        let task_state = state.clone();
+        state.spawn(async move {
+            match mail::auth::begin_login(task_state, provider, email, client_id).await {
                 Ok(url) => {
-                    eprintln!("[chibi-mail] auth url: {url}");
                     let _ = open::that(&url);
-                    let _ =
-                        tx.send(UiEvent::Status("Finish sign-in in your browser.".to_string()));
+                    let _ = tx.send(UiEvent::Status(
+                        "Finish sign-in in your browser".to_string(),
+                    ));
                 }
-                Err(e) => {
-                    let _ = tx.send(UiEvent::AuthErr(e.to_string()));
+                Err(error) => {
+                    let _ = tx.send(UiEvent::AuthErr(error.to_string()));
                 }
             }
         });
     }
 
-    // ------------------------------------------------------------------
-    // Theme
-    // ------------------------------------------------------------------
-
-    pub fn set_dark(&mut self, dark: bool) {
-        self.dark = dark;
+    pub fn notify(&mut self, message: impl Into<String>) {
+        self.toast = Some(message.into());
+        self.toast_until = Some(Instant::now() + Duration::from_secs(4));
     }
 
-    // ------------------------------------------------------------------
-    // Event draining
-    // ------------------------------------------------------------------
+    fn expire_toast(&mut self) {
+        if self
+            .toast_until
+            .map(|until| Instant::now() >= until)
+            .unwrap_or(false)
+        {
+            self.toast = None;
+            self.toast_until = None;
+        }
+    }
 
-    fn drain_events(&mut self, ctx: &egui::Context) {
-        while let Ok(ev) = self.rx.try_recv() {
-            match ev {
-                UiEvent::AccountsChanged => {
-                    self.refresh_accounts();
-                    ctx.request_repaint();
-                }
-                UiEvent::Mailboxes(mbs) => {
-                    let auto = self.selected_mailbox.is_none() && !mbs.is_empty();
-                    let idx = mbs
-                        .iter()
-                        .position(|m| m.role == crate::types::MailboxRole::Inbox)
-                        .unwrap_or(0);
-                    self.mailboxes = mbs;
-                    if auto {
-                        self.select_mailbox(idx);
-                    }
-                    ctx.request_repaint();
-                }
-                UiEvent::Messages(msgs) => {
-                    eprintln!("[chibi-mail] drained Messages: {}", msgs.len());
-                    self.messages = msgs;
-                    self.selected_message = None;
-                    self.current_message = None;
-                    ctx.request_repaint();
-                }
-                UiEvent::Message(msg) => {
-                    self.current_message = Some(*msg);
-                    ctx.request_repaint();
-                }
-                UiEvent::SendOk => {
-                    self.status = "Message sent".into();
-                    self.compose_open = false;
-                    ctx.request_repaint();
-                }
-                UiEvent::SendErr(e) => {
-                    self.status = format!("Send failed: {e}");
-                    ctx.request_repaint();
-                }
-                UiEvent::AuthOk(acct) => {
-                    self.refresh_accounts();
-                    self.selected_account = Some(acct.id);
-                    self.show_add_account = false;
-                    self.auth_status.clear();
-                    self.refresh_mailboxes();
-                    ctx.request_repaint();
-                }
-                UiEvent::AuthErr(e) => {
-                    eprintln!("[chibi-mail] sign-in failed: {e}");
-                    self.auth_status = format!("Sign-in failed: {e}");
-                    ctx.request_repaint();
-                }
-                UiEvent::SyncDone => {
-                    if let Some(i) = self.selected_mailbox {
-                        let mb = self.mailboxes.get(i).map(|m| m.path.clone());
-                        if let (Some(acct), Some(path)) =
-                            (self.selected_account.clone(), mb)
-                        {
-                            let tx = self.state.tx.clone();
-                            let state = self.state.clone();
-                            self.state.spawn(async move {
-                                if let Ok(msgs) =
-                                    mail::imap::list_messages(state, acct, path, 50, 0).await
-                                {
-                                    let _ = tx.send(UiEvent::Messages(msgs));
-                                }
-                            });
-                        }
-                    }
-                    ctx.request_repaint();
-                }
-                UiEvent::SyncErr(e) => {
-                    self.status = format!("Sync failed: {e}");
-                    ctx.request_repaint();
-                }
-                UiEvent::Status(s) => {
-                    self.status = s.clone();
-                    self.auth_status = s;
-                    ctx.request_repaint();
-                }
-                UiEvent::Error(e) => {
-                    self.status = e;
-                    ctx.request_repaint();
-                }
+    fn show_toast(&self, ctx: &egui::Context) {
+        let Some(message) = self.toast.as_deref() else {
+            return;
+        };
+        let palette = theme::Palette::for_theme(self.appearance);
+        egui::Area::new(egui::Id::new("local-toast"))
+            .anchor(egui::Align2::RIGHT_BOTTOM, [-24.0, -24.0])
+            .show(ctx, |ui| {
+                egui::Frame::none()
+                    .fill(palette.panel)
+                    .stroke(egui::Stroke::new(1.0_f32, palette.border))
+                    .rounding(12.0)
+                    .inner_margin(egui::Margin::same(12.0))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.painter().circle_filled(
+                                ui.cursor().min + egui::vec2(6.0, 10.0),
+                                4.0,
+                                palette.success,
+                            );
+                            ui.add_space(16.0);
+                            ui.label(egui::RichText::new(message).color(palette.text).size(13.0));
+                        });
+                    });
+            });
+    }
+}
+
+impl eframe::App for ChibiApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.expire_toast();
+        if self.live {
+            self.drain_live_events();
+        }
+        if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+            if self.compose_open {
+                self.discard_compose();
+            } else if self.settings_open {
+                self.settings_open = false;
+            } else if self.show_add_account {
+                self.show_add_account = false;
+            } else if self.narrow_reader {
+                self.narrow_reader = false;
             }
         }
+
+        let sidebar_palette = theme::Palette::for_theme(self.appearance);
+        egui::SidePanel::left("app-sidebar")
+            .exact_width(232.0)
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(
+                egui::Frame::none()
+                    .fill(sidebar_palette.sidebar)
+                    .inner_margin(0.0),
+            )
+            .show(ctx, |ui| sidebar::show(ui, self));
+        egui::TopBottomPanel::top("workspace-top")
+            .exact_height(76.0)
+            .show(ctx, |ui| top_bar::show(ui, self));
+
+        let narrow = ctx.screen_rect().width() < 1180.0;
+        let reader_requested = self.workspace.selected_id.is_some();
+        if narrow && reader_requested && self.narrow_reader {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                reading_pane::show(ui, self, true);
+            });
+        } else {
+            if !narrow && reader_requested {
+                egui::SidePanel::right("message-reader")
+                    .exact_width(440.0)
+                    .show(ctx, |ui| reading_pane::show(ui, self, false));
+            }
+            egui::CentralPanel::default().show(ctx, |ui| {
+                message_list::show(ui, self);
+            });
+        }
+
+        if self.compose_open {
+            compose::show(ctx, self);
+        }
+        if self.settings_open {
+            settings::show(ctx, self);
+        }
+        if self.show_add_account {
+            settings::show_add_account(ctx, self);
+        }
+        self.show_toast(ctx);
+        ctx.request_repaint_after(Duration::from_millis(250));
     }
 }
 
 fn ensure_reply(subject: &str) -> String {
-    if subject.to_lowercase().starts_with("re:") {
+    if subject.to_ascii_lowercase().starts_with("re:") {
         subject.to_string()
     } else {
         format!("Re: {subject}")
     }
 }
 
-fn ensure_fwd(subject: &str) -> String {
-    if subject.to_lowercase().starts_with("fwd:") {
+fn ensure_forward(subject: &str) -> String {
+    let lower = subject.to_ascii_lowercase();
+    if lower.starts_with("fwd:") || lower.starts_with("fw:") {
         subject.to_string()
     } else {
         format!("Fwd: {subject}")
-    }
-}
-
-impl eframe::App for ChibiApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.drain_events(ctx);
-        ctx.request_repaint_after(std::time::Duration::from_millis(300));
-
-        // Top bar
-        egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                crate::ui::logo::mark(ui, 20.0);
-                ui.label(
-                    egui::RichText::new("Chibi Mail")
-                        .strong()
-                        .size(16.0),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if !self.status.is_empty() {
-                        let shown = crate::ui::theme::clamp(&self.status, 48);
-                        ui.label(egui::RichText::new(shown).weak().small());
-                    }
-                    // theme toggle: a quiet icon button — moon in light, sun in dark
-                    let c = crate::ui::theme::Colors::for_theme(self.dark);
-                    let (ir, resp) =
-                        ui.allocate_exact_size(egui::vec2(26.0, 26.0), egui::Sense::click());
-                    if resp.hovered() {
-                        ui.painter()
-                            .rect_filled(ir, egui::Rounding::same(6.0), c.raised);
-                    }
-                    let icon = if self.dark {
-                        crate::ui::icons::Icon::Sun
-                    } else {
-                        crate::ui::icons::Icon::Moon
-                    };
-                    let inner = egui::Rect::from_min_size(
-                        ir.min + egui::vec2(5.0, 5.0),
-                        egui::vec2(16.0, 16.0),
-                    );
-                    crate::ui::icons::draw(ui.painter(), inner, icon, c.secondary, 1.6);
-                    if resp.clicked() {
-                        self.set_dark(!self.dark);
-                        crate::ui::theme::apply(ctx, self.dark);
-                    }
-                });
-            });
-        });
-
-        // Sidebar
-        egui::SidePanel::left("sidebar")
-            .resizable(true)
-            .default_width(240.0)
-            .show(ctx, |ui| {
-                crate::ui::sidebar::show(ui, self);
-            });
-
-        // Reading pane (right) when a message is open
-        if self.current_message.is_some() {
-            egui::SidePanel::right("reading_pane")
-                .resizable(true)
-                .default_width(480.0)
-                .show(ctx, |ui| {
-                    crate::ui::reading_pane::show(ui, self);
-                });
-        }
-
-        // Central: message list
-        egui::CentralPanel::default().show(ctx, |ui| {
-            crate::ui::message_list::show(ui, self);
-        });
-
-        // Overlays
-        if self.compose_open {
-            crate::ui::compose::show(ctx, self);
-        }
-        if self.show_settings {
-            crate::ui::settings::show(ctx, self);
-        }
-        if self.show_add_account {
-            crate::ui::settings::show_add_account(ctx, self);
-        }
     }
 }

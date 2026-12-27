@@ -1,166 +1,192 @@
-use egui::epaint::Rounding;
-use egui::{Rect, RichText, ScrollArea, Ui};
+use egui::{Align, RichText, ScrollArea, Stroke, Ui};
 
 use crate::app::ChibiApp;
-use crate::ui::{icons, theme};
 
-/// A quiet icon+label action button with a hover surface. Returns clicked.
-fn action_btn(ui: &mut Ui, c: &theme::Colors, icon: icons::Icon, label: &str) -> bool {
-    let galley = ui.fonts(|f| {
-        f.layout_no_wrap(
-            label.to_string(),
-            egui::FontId::proportional(13.0),
-            c.secondary,
-        )
+use super::{icons, theme, widgets};
+
+pub fn show(ui: &mut Ui, app: &mut ChibiApp, narrow: bool) {
+    let palette = theme::Palette::for_theme(app.appearance);
+    let offline = std::env::var_os("CHIBI_MAIL_OFFLINE").is_some();
+    ui.add_space(14.0);
+    ui.horizontal(|ui| {
+        ui.add_space(20.0);
+        if narrow && ui.button("←  Messages").clicked() {
+            app.narrow_reader = false;
+        }
+        if !narrow {
+            ui.label(RichText::new("Message").color(palette.muted).size(12.0));
+        }
+        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+            if widgets::icon_button(ui, icons::Icon::Trash, "Move to Trash", &palette, 17.0) {
+                app.trash_selected();
+            }
+            if widgets::icon_button(ui, icons::Icon::Archive, "Archive", &palette, 17.0) {
+                app.archive_selected();
+            }
+            if widgets::icon_button(ui, icons::Icon::Star, "Toggle star", &palette, 17.0) {
+                app.toggle_star_selected();
+            }
+            if narrow && widgets::icon_button(ui, icons::Icon::Close, "Close", &palette, 17.0) {
+                app.narrow_reader = false;
+            }
+        });
+        ui.add_space(20.0);
     });
-    let text_w = galley.size().x;
-    let w = 16.0 + 6.0 + text_w + 16.0;
-    let h = 26.0;
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::click());
+    ui.add_space(4.0);
+    ui.separator();
 
-    if resp.hovered() {
-        ui.painter()
-            .rect_filled(rect, Rounding::same(6.0), c.raised);
-    }
-    let ir = Rect::from_min_size(
-        egui::pos2(rect.min.x + 8.0, rect.center().y - 8.0),
-        egui::vec2(16.0, 16.0),
-    );
-    icons::draw(ui.painter(), ir, icon, c.secondary, 1.6);
-
-    let lr = Rect::from_min_max(
-        egui::pos2(rect.min.x + 30.0, rect.min.y),
-        egui::pos2(rect.max.x - 8.0, rect.max.y),
-    );
-    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(lr));
-    child.vertical_centered(|ui| {
-        ui.label(RichText::new(label).color(c.secondary).size(13.0));
-    });
-
-    resp.clicked()
-}
-
-/// Humanize a byte count.
-fn human_size(bytes: u64) -> String {
-    const KB: u64 = 1024;
-    const MB: u64 = KB * 1024;
-    const GB: u64 = MB * 1024;
-    if bytes >= GB {
-        format!("{:.1} GB", bytes as f64 / GB as f64)
-    } else if bytes >= MB {
-        format!("{:.1} MB", bytes as f64 / MB as f64)
-    } else if bytes >= KB {
-        format!("{} KB", bytes / KB)
-    } else {
-        format!("{bytes} B")
-    }
-}
-
-/// Right panel: the selected message, typeset like a letter on paper.
-pub fn show(ui: &mut Ui, app: &mut ChibiApp) {
-    let c = theme::Colors::for_theme(app.dark);
-
-    let Some(msg) = app.current_message.clone() else {
+    let Some(message) = app.workspace.selected_message().cloned() else {
         ui.vertical_centered(|ui| {
-            ui.add_space(56.0);
-            ui.label(RichText::new("Select a message to read").color(c.muted));
+            ui.add_space(120.0);
+            ui.label(
+                RichText::new("Select a message to read")
+                    .color(palette.muted)
+                    .size(14.0),
+            );
         });
         return;
     };
 
-    // generous side margins so it reads like a letter, not a form
-    ui.horizontal(|ui| {
-        ui.add_space(28.0);
-        ui.vertical(|ui| {
-            ui.set_max_width(ui.available_width());
-
-            ui.add_space(4.0);
-            ui.label(RichText::new(&msg.subject).strong().size(20.0).color(c.primary));
-            ui.add_space(8.0);
-
+    ScrollArea::vertical()
+        .id_salt(if narrow {
+            "narrow-message-scroll"
+        } else {
+            "message-scroll"
+        })
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let content_width = (ui.available_width() - 56.0).max(220.0);
             ui.horizontal(|ui| {
-                let sender = if msg.from_name.is_empty() {
-                    msg.from_email.as_str()
-                } else {
-                    msg.from_name.as_str()
-                };
-                ui.label(RichText::new(sender).strong().color(c.primary));
-                if !msg.from_name.is_empty() && !msg.from_email.is_empty() {
-                    ui.label(RichText::new(format!("<{}>", msg.from_email)).color(c.muted).small());
-                }
-            });
-            ui.add_space(2.0);
-            ui.label(RichText::new(&msg.date).color(c.muted).small().monospace());
-
-            ui.add_space(10.0);
-            ui.separator();
-            ui.add_space(6.0);
-
-            // --- action row ---------------------------------------------
-            ui.horizontal(|ui| {
-                if action_btn(ui, &c, icons::Icon::Reply, "Reply") {
-                    app.open_reply(false);
-                }
-                if action_btn(ui, &c, icons::Icon::ReplyAll, "Reply all") {
-                    app.open_reply(true);
-                }
-                if action_btn(ui, &c, icons::Icon::Forward, "Forward") {
-                    app.open_forward();
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if action_btn(ui, &c, icons::Icon::Delete, "Delete") {
-                        app.delete_selected();
-                    }
-                    if action_btn(ui, &c, icons::Icon::Archive, "Archive") {
-                        app.archive_selected();
-                    }
-                });
-            });
-
-            ui.add_space(6.0);
-            ui.separator();
-            ui.add_space(10.0);
-
-            // --- the letter body ----------------------------------------
-            ScrollArea::vertical().show(ui, |ui| {
-                ui.add_space(2.0);
-                if !msg.body_html.is_empty() {
-                    crate::ui::html_render::render(ui, &msg.body_html);
-                } else if msg.body_text.is_empty() {
-                    ui.label(RichText::new("No content").color(c.muted).italics());
-                } else {
+                ui.add_space(28.0);
+                ui.vertical(|ui| {
+                    ui.set_max_width(content_width);
+                    ui.add_space(20.0);
+                    ui.horizontal(|ui| {
+                        widgets::avatar(
+                            ui,
+                            &message.from_name,
+                            widgets::avatar_color(&message.from_name),
+                            44.0,
+                        );
+                        ui.add_space(12.0);
+                        ui.vertical(|ui| {
+                            let sender = if message.from_name.is_empty() {
+                                message.from_email.clone()
+                            } else {
+                                message.from_name.clone()
+                            };
+                            ui.label(
+                                RichText::new(sender)
+                                    .color(palette.text)
+                                    .size(14.0)
+                                    .strong(),
+                            );
+                            ui.label(
+                                RichText::new(&message.from_email)
+                                    .color(palette.muted)
+                                    .size(12.0),
+                            );
+                        });
+                    });
+                    ui.add_space(20.0);
                     ui.label(
-                        RichText::new(&msg.body_text)
-                            .color(c.primary)
-                            .line_height(Some(1.5)),
+                        RichText::new(&message.subject)
+                            .font(theme::serif(27.0))
+                            .color(palette.text),
                     );
-                }
-            });
-
-            // --- attachments --------------------------------------------
-            if !msg.attachments.is_empty() {
-                ui.add_space(12.0);
-                ui.separator();
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    let (ir, _) =
-                        ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
-                    icons::draw(ui.painter(), ir, icons::Icon::Attach, c.muted, 1.6);
-                    ui.add_space(6.0);
-                    ui.label(RichText::new("Attachments").color(c.muted).small());
-                });
-                ui.add_space(4.0);
-                for att in &msg.attachments {
+                    ui.add_space(8.0);
                     ui.label(
-                        RichText::new(format!("{}  ·  {}", att.filename, human_size(att.size)))
-                            .color(c.secondary)
-                            .small(),
+                        RichText::new(widgets::full_date(message.received_at))
+                            .color(palette.faint)
+                            .size(11.0),
                     );
-                }
-            }
+                    ui.add_space(18.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if widgets::button(ui, "Reply", &palette, widgets::ButtonKind::Secondary) {
+                            app.open_reply(false);
+                        }
+                        ui.add_space(6.0);
+                        if widgets::button(ui, "Reply all", &palette, widgets::ButtonKind::Ghost) {
+                            app.open_reply(true);
+                        }
+                        ui.add_space(6.0);
+                        if widgets::button(ui, "Forward", &palette, widgets::ButtonKind::Ghost) {
+                            app.open_forward();
+                        }
+                        ui.add_space(6.0);
+                        let read_action = if message.unread {
+                            "Mark read"
+                        } else {
+                            "Mark unread"
+                        };
+                        if widgets::button(ui, read_action, &palette, widgets::ButtonKind::Ghost) {
+                            app.toggle_read_selected();
+                        }
+                    });
+                    ui.add_space(20.0);
+                    ui.separator();
+                    ui.add_space(20.0);
 
-            ui.add_space(12.0);
+                    for (index, paragraph) in message.body.split("\n\n").enumerate() {
+                        if index > 0 {
+                            ui.add_space(12.0);
+                        }
+                        ui.label(RichText::new(paragraph).color(palette.text).size(14.0));
+                    }
+
+                    if let Some(attachment) = &message.attachment {
+                        ui.add_space(24.0);
+                        egui::Frame::none()
+                            .fill(palette.panel_alt)
+                            .stroke(Stroke::new(1.0_f32, palette.border))
+                            .rounding(10.0)
+                            .inner_margin(12.0)
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    icons::draw(
+                                        ui.painter(),
+                                        egui::Rect::from_center_size(
+                                            ui.cursor().min + egui::vec2(9.0, 9.0),
+                                            egui::Vec2::splat(18.0),
+                                        ),
+                                        icons::Icon::Attach,
+                                        palette.muted,
+                                        1.5,
+                                    );
+                                    ui.add_space(28.0);
+                                    ui.vertical(|ui| {
+                                        ui.label(
+                                            RichText::new(attachment)
+                                                .color(palette.text)
+                                                .size(13.0),
+                                        );
+                                        ui.label(
+                                            RichText::new(if app.live && offline {
+                                                "Cached attachment"
+                                            } else if app.live {
+                                                "Email attachment"
+                                            } else {
+                                                "Synthetic attachment"
+                                            })
+                                            .color(palette.muted)
+                                            .size(11.0),
+                                        );
+                                    });
+                                });
+                            });
+                    }
+                    ui.add_space(28.0);
+                    let footer = if app.live && offline {
+                        "Cached message · offline SQLite"
+                    } else if app.live {
+                        "Live message · IMAP/SMTP"
+                    } else {
+                        "Synthetic message · no network activity"
+                    };
+                    ui.label(RichText::new(footer).color(palette.faint).size(11.0));
+                    ui.add_space(20.0);
+                });
+                ui.add_space(28.0);
+            });
         });
-        ui.add_space(28.0);
-    });
 }

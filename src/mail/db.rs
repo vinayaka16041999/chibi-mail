@@ -13,16 +13,21 @@ pub struct Db {
 
 impl Db {
     pub fn open(path: &Path) -> Result<Db> {
-        let conn = Connection::open(path)
-            .map_err(|e| MailError::Db(format!("open db: {e}")))?;
+        let conn = Connection::open(path).map_err(|e| MailError::Db(format!("open db: {e}")))?;
         let db = Db { conn };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        }
         db.init_schema()?;
         Ok(db)
     }
 
+    #[cfg(test)]
     pub fn in_memory() -> Result<Db> {
-        let conn = Connection::open_in_memory()
-            .map_err(|e| MailError::Db(format!("memory db: {e}")))?;
+        let conn =
+            Connection::open_in_memory().map_err(|e| MailError::Db(format!("memory db: {e}")))?;
         let db = Db { conn };
         db.init_schema()?;
         Ok(db)
@@ -65,6 +70,7 @@ impl Db {
                 filename   TEXT    NOT NULL DEFAULT '',
                 mime       TEXT    NOT NULL DEFAULT '',
                 size       INTEGER NOT NULL DEFAULT 0,
+                data       BLOB,
                 PRIMARY KEY(account_id, mailbox, uid, part_id)
             );
 
@@ -87,6 +93,9 @@ impl Db {
                 ON drafts(account_id);
             "#,
         )?;
+        let _ = self
+            .conn
+            .execute("ALTER TABLE attachments ADD COLUMN data BLOB", []);
 
         // FTS5 external-content index over the messages table. Best-effort:
         // a failure here (e.g. FTS5 not compiled in) leaves the table absent
@@ -198,9 +207,9 @@ impl Db {
                 unread         = excluded.unread,
                 flagged        = excluded.flagged,
                 has_attachment = excluded.has_attachment,
-                body_text      = excluded.body_text,
-                body_html      = excluded.body_html,
-                message_id     = excluded.message_id
+                body_text      = COALESCE(excluded.body_text, messages.body_text),
+                body_html      = COALESCE(excluded.body_html, messages.body_html),
+                message_id     = COALESCE(excluded.message_id, messages.message_id)
             "#,
             params![
                 account_id,
@@ -224,11 +233,61 @@ impl Db {
         Ok(())
     }
 
+    pub fn upsert_full_message(&self, account_id: &str, message: &Message) -> Result<()> {
+        let summary = MessageSummary {
+            uid: message.uid,
+            thread_id: message.thread_id.clone(),
+            mailbox: message.mailbox.clone(),
+            from_name: message.from_name.clone(),
+            from_email: message.from_email.clone(),
+            to: message.to.clone(),
+            subject: message.subject.clone(),
+            snippet: String::new(),
+            date: message.date.clone(),
+            unread: message.unread,
+            flagged: message.flagged,
+            has_attachment: !message.attachments.is_empty(),
+        };
+        self.upsert_message(
+            account_id,
+            &summary,
+            Some(&message.body_text),
+            Some(&message.body_html),
+        )?;
+        self.conn.execute(
+            "UPDATE messages SET message_id = ?1 WHERE account_id = ?2 AND mailbox = ?3 AND uid = ?4",
+            params![message.message_id, account_id, message.mailbox, message.uid as i64],
+        )?;
+        for attachment in &message.attachments {
+            self.conn.execute(
+                "INSERT OR REPLACE INTO attachments
+                    (account_id, mailbox, uid, part_id, filename, mime, size, data)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    account_id,
+                    message.mailbox,
+                    message.uid as i64,
+                    attachment.part_id,
+                    attachment.filename,
+                    attachment.mime,
+                    attachment.size as i64,
+                    attachment.data.as_deref(),
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
     /// Load the attachments cached for a message (metadata only; `data` is
     /// populated lazily by the caller when the message is opened).
-    fn attachments_for(&self, account_id: &str, mailbox: &str, uid: u32) -> Result<Vec<Attachment>> {
+    fn attachments_for(
+        &self,
+        account_id: &str,
+        mailbox: &str,
+        uid: u32,
+    ) -> Result<Vec<Attachment>> {
         let mut stmt = self.conn.prepare(
-            "SELECT part_id, filename, mime, size
+            "SELECT part_id, filename, mime, size, data
              FROM attachments
              WHERE account_id = ?1 AND mailbox = ?2 AND uid = ?3
              ORDER BY part_id",
@@ -239,7 +298,7 @@ impl Db {
                 filename: row.get("filename")?,
                 mime: row.get("mime")?,
                 size: row.get::<_, i64>("size")? as u64,
-                data: None,
+                data: row.get::<_, Option<Vec<u8>>>("data")?,
             })
         })?;
         let mut out = Vec::new();
@@ -254,7 +313,12 @@ impl Db {
     /// Returns `None` when the message is not cached. Fields not stored in the
     /// cache schema (`cc`, `in_reply_to`, `references`) come back empty; the
     /// attachments list is metadata-only (`data` is `None`).
-    pub fn get_message(&self, account_id: &str, mailbox: &str, uid: u32) -> Result<Option<Message>> {
+    pub fn get_message(
+        &self,
+        account_id: &str,
+        mailbox: &str,
+        uid: u32,
+    ) -> Result<Option<Message>> {
         let mut stmt = self.conn.prepare(
             r#"
             SELECT thread_id, from_name, from_email, "to", subject, date, message_id,
@@ -277,11 +341,17 @@ impl Db {
             cc: String::new(),
             subject: row.get("subject")?,
             date: row.get("date")?,
-            message_id: row.get::<_, Option<String>>("message_id")?.unwrap_or_default(),
+            message_id: row
+                .get::<_, Option<String>>("message_id")?
+                .unwrap_or_default(),
             in_reply_to: String::new(),
             references: Vec::new(),
-            body_text: row.get::<_, Option<String>>("body_text")?.unwrap_or_default(),
-            body_html: row.get::<_, Option<String>>("body_html")?.unwrap_or_default(),
+            body_text: row
+                .get::<_, Option<String>>("body_text")?
+                .unwrap_or_default(),
+            body_html: row
+                .get::<_, Option<String>>("body_html")?
+                .unwrap_or_default(),
             attachments: self.attachments_for(account_id, mailbox, uid)?,
             unread: row.get("unread")?,
             flagged: row.get("flagged")?,
@@ -342,7 +412,12 @@ impl Db {
 
     /// FTS5-backed search: join the index back to `messages` to filter by
     /// account and return full summaries.
-    fn search_fts(&self, account_id: &str, fts_query: &str, limit: u32) -> Result<Vec<MessageSummary>> {
+    fn search_fts(
+        &self,
+        account_id: &str,
+        fts_query: &str,
+        limit: u32,
+    ) -> Result<Vec<MessageSummary>> {
         let mut stmt = self.conn.prepare(
             r#"
             SELECT m.uid, m.thread_id, m.mailbox, m.from_name, m.from_email, m."to", m.subject,
@@ -365,7 +440,12 @@ impl Db {
     }
 
     /// `LIKE`-based fallback search used when FTS5 is unavailable.
-    fn search_like(&self, account_id: &str, query: &str, limit: u32) -> Result<Vec<MessageSummary>> {
+    fn search_like(
+        &self,
+        account_id: &str,
+        query: &str,
+        limit: u32,
+    ) -> Result<Vec<MessageSummary>> {
         let pat = format!("%{}%", query.replace('%', "\\%").replace('_', "\\_"));
         let mut stmt = self.conn.prepare(
             "SELECT uid, thread_id, mailbox, from_name, from_email, \"to\", subject, snippet, date,
@@ -389,8 +469,35 @@ impl Db {
         Ok(out)
     }
 
+    pub fn move_message(
+        &self,
+        account_id: &str,
+        mailbox: &str,
+        uid: u32,
+        target: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE OR REPLACE messages SET mailbox = ?1
+             WHERE account_id = ?2 AND mailbox = ?3 AND uid = ?4",
+            params![target, account_id, mailbox, uid as i64],
+        )?;
+        self.conn.execute(
+            "UPDATE OR REPLACE attachments SET mailbox = ?1
+             WHERE account_id = ?2 AND mailbox = ?3 AND uid = ?4",
+            params![target, account_id, mailbox, uid as i64],
+        )?;
+        Ok(())
+    }
+
     /// Toggle the `unread` or `flagged` flag on a cached message.
-    pub fn set_flag(&self, account_id: &str, mailbox: &str, uid: u32, flag: &str, value: bool) -> Result<()> {
+    pub fn set_flag(
+        &self,
+        account_id: &str,
+        mailbox: &str,
+        uid: u32,
+        flag: &str,
+        value: bool,
+    ) -> Result<()> {
         let sql = match flag {
             "unread" => {
                 "UPDATE messages SET unread = ?1
@@ -402,7 +509,8 @@ impl Db {
             }
             other => return Err(MailError::Other(format!("unknown flag: {other}"))),
         };
-        self.conn.execute(sql, params![value, account_id, mailbox, uid as i64])?;
+        self.conn
+            .execute(sql, params![value, account_id, mailbox, uid as i64])?;
         Ok(())
     }
 
@@ -442,6 +550,7 @@ impl Db {
     }
 
     /// List all drafts for an account, ordered by id.
+    #[allow(dead_code)]
     pub fn list_drafts(&self, account_id: &str) -> Result<Vec<Draft>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, account_id, to_addr, cc, bcc, subject, body, in_reply_to, references_json, is_reply
@@ -474,14 +583,17 @@ impl Db {
     }
 
     /// Delete a draft by id.
+    #[allow(dead_code)]
     pub fn delete_draft(&self, id: &str) -> Result<()> {
-        self.conn.execute("DELETE FROM drafts WHERE id = ?1", params![id])?;
+        self.conn
+            .execute("DELETE FROM drafts WHERE id = ?1", params![id])?;
         Ok(())
     }
 
     /// Drop all cached messages (and their attachments) for a mailbox.
     ///
     /// The `messages` delete trigger keeps the FTS5 index in sync.
+    #[allow(dead_code)]
     pub fn clear_mailbox(&self, account_id: &str, mailbox: &str) -> Result<()> {
         self.conn.execute(
             "DELETE FROM messages WHERE account_id = ?1 AND mailbox = ?2",
@@ -492,5 +604,104 @@ impl Db {
             params![account_id, mailbox],
         )?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Db;
+    use crate::types::{Attachment, Message, MessageSummary};
+
+    fn message() -> Message {
+        Message {
+            uid: 7,
+            thread_id: "thread-1".to_string(),
+            mailbox: "INBOX".to_string(),
+            from_name: "Alice".to_string(),
+            from_email: "alice@example.test".to_string(),
+            to: "bob@example.test".to_string(),
+            cc: String::new(),
+            subject: "SQLite flow".to_string(),
+            date: "Sun, 27 Dec 2026 07:00:00 +0000".to_string(),
+            message_id: "<sqlite@example.test>".to_string(),
+            in_reply_to: String::new(),
+            references: Vec::new(),
+            body_text: "Cached body".to_string(),
+            body_html: "<p>Cached body</p>".to_string(),
+            attachments: vec![Attachment {
+                part_id: "0".to_string(),
+                filename: "hello.bin".to_string(),
+                mime: "application/octet-stream".to_string(),
+                size: 4,
+                data: Some(vec![0, 1, 2, 255]),
+            }],
+            unread: true,
+            flagged: true,
+        }
+    }
+
+    fn summary(message: &Message) -> MessageSummary {
+        MessageSummary {
+            uid: message.uid,
+            thread_id: message.thread_id.clone(),
+            mailbox: message.mailbox.clone(),
+            from_name: message.from_name.clone(),
+            from_email: message.from_email.clone(),
+            to: message.to.clone(),
+            subject: message.subject.clone(),
+            snippet: String::new(),
+            date: message.date.clone(),
+            unread: message.unread,
+            flagged: message.flagged,
+            has_attachment: true,
+        }
+    }
+
+    #[test]
+    fn file_backed_sqlite_round_trip_preserves_message_and_attachment() {
+        let path =
+            std::env::temp_dir().join(format!("chibi-mail-sqlite-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        {
+            let db = Db::open(&path).unwrap();
+            let message = message();
+            db.upsert_full_message("account", &message).unwrap();
+            db.upsert_message("account", &summary(&message), None, None)
+                .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        let loaded = db
+            .get_message("account", "INBOX", 7)
+            .unwrap()
+            .expect("message should be cached");
+        assert_eq!(loaded.body_text, "Cached body");
+        assert_eq!(loaded.attachments.len(), 1);
+        assert_eq!(
+            loaded.attachments[0].data.as_deref(),
+            Some(&[0, 1, 2, 255][..])
+        );
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn drafts_and_mailbox_cleanup_use_in_memory_sqlite() {
+        let db = Db::in_memory().unwrap();
+        let draft = crate::types::Draft {
+            id: "draft-1".to_string(),
+            account_id: "account".to_string(),
+            to: "bob@example.test".to_string(),
+            subject: "Draft".to_string(),
+            body: "Draft body".to_string(),
+            ..Default::default()
+        };
+        db.save_draft(&draft).unwrap();
+        assert_eq!(db.list_drafts("account").unwrap().len(), 1);
+        db.delete_draft("draft-1").unwrap();
+        assert!(db.list_drafts("account").unwrap().is_empty());
+
+        db.upsert_full_message("account", &message()).unwrap();
+        db.clear_mailbox("account", "INBOX").unwrap();
+        assert!(db.get_message("account", "INBOX", 7).unwrap().is_none());
     }
 }
