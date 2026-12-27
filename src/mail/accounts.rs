@@ -8,12 +8,6 @@ pub fn list(state: &AppState) -> Result<Vec<AccountView>> {
     Ok(cfg.accounts.iter().map(|a| a.redacted()).collect())
 }
 
-/// Full account record (with secrets) by id.
-pub fn get(state: &AppState, id: &str) -> Result<Option<Account>> {
-    let cfg = state.config.lock().unwrap();
-    Ok(cfg.accounts.iter().find(|a| a.id == id).cloned())
-}
-
 pub fn add(state: &AppState, account: Account) -> Result<()> {
     let mut cfg = state.config.lock().unwrap();
     match cfg
@@ -24,7 +18,7 @@ pub fn add(state: &AppState, account: Account) -> Result<()> {
         Some(existing) => *existing = account,
         None => cfg.accounts.push(account),
     }
-    cfg.save()
+    cfg.save_to(&state.config_path)
 }
 
 pub fn update(state: &AppState, account: Account) -> Result<()> {
@@ -32,11 +26,5 @@ pub fn update(state: &AppState, account: Account) -> Result<()> {
     if let Some(a) = cfg.accounts.iter_mut().find(|a| a.id == account.id) {
         *a = account;
     }
-    cfg.save()
-}
-
-pub fn remove(state: &AppState, id: &str) -> Result<()> {
-    let mut cfg = state.config.lock().unwrap();
-    cfg.accounts.retain(|a| a.id != id);
-    cfg.save()
+    cfg.save_to(&state.config_path)
 }

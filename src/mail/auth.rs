@@ -156,20 +156,26 @@ async fn exchange_code_for_tokens(
 async fn refresh_token_request(
     token_url: &str,
     client_id: &str,
+    client_secret: &str,
     refresh_token: &str,
 ) -> Result<TokenResponse> {
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());
+    let mut body = format!(
+        "grant_type=refresh_token&refresh_token={}&client_id={}",
+        urlencoding(refresh_token),
+        urlencoding(client_id),
+    );
+    if !client_secret.is_empty() {
+        body.push_str("&client_secret=");
+        body.push_str(&urlencoding(client_secret));
+    }
     let resp = client
         .post(token_url)
         .header("Content-Type", "application/x-www-form-urlencoded")
-        .body(format!(
-            "grant_type=refresh_token&refresh_token={}&client_id={}",
-            urlencoding(refresh_token),
-            urlencoding(client_id),
-        ))
+        .body(body)
         .send()
         .await
         .map_err(|e| MailError::Auth(format!("refresh request failed: {e}")))?;
@@ -237,13 +243,11 @@ async fn run_callback_server(
         .map_err(|e| MailError::Auth(format!("cannot bind loopback port {REDIRECT_PORT}: {e}")))?;
 
     // Wait for the OAuth redirect (with a 5-minute timeout).
-    let (mut stream, _peer) = tokio::time::timeout(
-        std::time::Duration::from_secs(300),
-        listener.accept(),
-    )
-    .await
-    .map_err(|_| MailError::Auth("OAuth login timed out (5 minutes)".to_string()))?
-    .map_err(|e| MailError::Auth(format!("loopback accept failed: {e}")))?;
+    let (mut stream, _peer) =
+        tokio::time::timeout(std::time::Duration::from_secs(300), listener.accept())
+            .await
+            .map_err(|_| MailError::Auth("OAuth login timed out (5 minutes)".to_string()))?
+            .map_err(|e| MailError::Auth(format!("loopback accept failed: {e}")))?;
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -257,15 +261,11 @@ async fn run_callback_server(
 
     // Parse the first line: GET /callback?code=...&state=... HTTP/1.1
     let first_line = request.lines().next().unwrap_or("");
-    let path = first_line
-        .split(' ')
-        .nth(1)
-        .unwrap_or("/");
+    let path = first_line.split(' ').nth(1).unwrap_or("/");
 
     // Extract the `code` query parameter.
-    let code = extract_query_param(path, "code").ok_or_else(|| {
-        MailError::Auth(format!("no code parameter in callback: {path}"))
-    })?;
+    let code = extract_query_param(path, "code")
+        .ok_or_else(|| MailError::Auth(format!("no code parameter in callback: {path}")))?;
     eprintln!("[chibi-mail] callback received; code extracted");
 
     // Send a success response to the browser.
@@ -281,11 +281,16 @@ async fn run_callback_server(
 
     // Exchange the authorization code for tokens.
     let cfg = provider_oauth_config(&provider);
-    let client_secret = resolve_client_secret(&provider);
+    let client_secret = resolve_client_secret_for_state(&state, &provider);
     eprintln!("[chibi-mail] exchanging code for tokens…");
-    let tokens =
-        exchange_code_for_tokens(cfg.token_url, &client_id, &client_secret, &code, &code_verifier)
-            .await?;
+    let tokens = exchange_code_for_tokens(
+        cfg.token_url,
+        &client_id,
+        &client_secret,
+        &code,
+        &code_verifier,
+    )
+    .await?;
     eprintln!("[chibi-mail] token exchange ok");
 
     // Build the account.
@@ -386,17 +391,21 @@ pub fn resolve_client_id(provider: &Provider) -> String {
             return v;
         }
     }
-    if let Ok(cfg) = crate::config::Config::load() {
-        if let Some(id) = cfg.settings.oauth_client_id {
+    provider
+        .defaults()
+        .oauth_client_id
+        .unwrap_or_else(|| String::from(""))
+}
+
+pub fn resolve_client_id_for_state(state: &AppState, provider: &Provider) -> String {
+    if let Ok(cfg) = state.config.lock() {
+        if let Some(id) = cfg.settings.oauth_client_id.clone() {
             if !id.is_empty() {
                 return id;
             }
         }
     }
-    provider
-        .defaults()
-        .oauth_client_id
-        .unwrap_or_else(|| String::from(""))
+    resolve_client_id(provider)
 }
 
 /// The client secret the token endpoint requires for this client. Desktop
@@ -412,14 +421,18 @@ pub fn resolve_client_secret(provider: &Provider) -> String {
             return v;
         }
     }
-    if let Ok(cfg) = crate::config::Config::load() {
-        if let Some(s) = cfg.settings.oauth_client_secret {
-            if !s.is_empty() {
-                return s;
+    String::new()
+}
+
+pub fn resolve_client_secret_for_state(state: &AppState, provider: &Provider) -> String {
+    if let Ok(cfg) = state.config.lock() {
+        if let Some(secret) = cfg.settings.oauth_client_secret.clone() {
+            if !secret.is_empty() {
+                return secret;
             }
         }
     }
-    String::new()
+    resolve_client_secret(provider)
 }
 
 /// Start the OAuth2 PKCE login for a provider.
@@ -505,16 +518,18 @@ pub async fn refresh_access_token(state: &AppState, account: &Account) -> Result
         .as_deref()
         .ok_or_else(|| MailError::Auth("no refresh token available".to_string()))?;
 
-    let client_id = resolve_client_id(&account.provider);
+    let client_id = resolve_client_id_for_state(state, &account.provider);
+    let client_secret = resolve_client_secret_for_state(state, &account.provider);
 
     let cfg = provider_oauth_config(&account.provider);
-    let tokens = match refresh_token_request(cfg.token_url, &client_id, refresh_tok).await {
-        Ok(t) => t,
-        Err(e) => {
-            eprintln!("[chibi-mail] refresh failed: {e}");
-            return Err(e);
-        }
-    };
+    let tokens =
+        match refresh_token_request(cfg.token_url, &client_id, &client_secret, refresh_tok).await {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("[chibi-mail] refresh failed: {e}");
+                return Err(e);
+            }
+        };
 
     // Update the account with new tokens.
     let now = chrono::Utc::now().timestamp();
@@ -530,4 +545,72 @@ pub async fn refresh_access_token(state: &AppState, account: &Account) -> Result
     accounts::update(state, updated)?;
 
     Ok(tokens.access_token)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::refresh_token_request;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn refresh_request_sends_client_secret_and_parses_response() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 2048];
+            loop {
+                let count = stream.read(&mut buffer).await.unwrap();
+                if count == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buffer[..count]);
+                if let Some(header_end) =
+                    request.windows(4).position(|window| window == b"\r\n\r\n")
+                {
+                    let headers = String::from_utf8_lossy(&request[..header_end]);
+                    let content_length = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            if name.eq_ignore_ascii_case("content-length") {
+                                value.trim().parse::<usize>().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0);
+                    if request.len() >= header_end + 4 + content_length {
+                        break;
+                    }
+                }
+            }
+            let request = String::from_utf8_lossy(&request);
+            assert!(request.starts_with("POST /token HTTP/1.1"));
+            assert!(request.contains("grant_type=refresh_token"));
+            assert!(request.contains("refresh_token=refresh%2Ftoken"));
+            assert!(request.contains("client_id=client%20id"));
+            assert!(request.contains("client_secret=not-a-real-secret"));
+
+            let body = r#"{"access_token":"new-access-token","refresh_token":"new-refresh-token","expires_in":3600}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(), body
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+
+        let tokens = refresh_token_request(
+            &format!("http://{address}/token"),
+            "client id",
+            "not-a-real-secret",
+            "refresh/token",
+        )
+        .await
+        .unwrap();
+        assert_eq!(tokens.access_token, "new-access-token");
+        assert_eq!(tokens.refresh_token.as_deref(), Some("new-refresh-token"));
+        server.await.unwrap();
+    }
 }

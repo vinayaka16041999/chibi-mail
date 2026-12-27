@@ -1,135 +1,209 @@
-use egui::epaint::Rounding;
-use egui::{Color32, Context, Stroke, Visuals};
+use egui::{Color32, Context, FontData, FontDefinitions, FontFamily, FontId, Stroke, Visuals};
 
-// Chibi Mail palette — "a writing desk": warm paper, ink text, one teal-ink
-// accent. Derived from the product (mail = letters on a desk), not a template.
-pub const ACCENT: Color32 = Color32::from_rgb(0x0f, 0x76, 0x6e); // deep teal ink
-/// Text/icon color that sits on the accent fill — warm paper white, never pure
-/// white, so primary buttons stay in the same family as the rest of the desk.
-pub const ON_ACCENT: Color32 = Color32::from_rgb(0xfd, 0xfb, 0xf7);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Theme {
+    Light,
+    Dark,
+}
 
-// Warm paper (light)
-const PAPER_PAGE: Color32 = Color32::from_rgb(0xf7, 0xf4, 0xee);
-const PAPER_CARD: Color32 = Color32::from_rgb(0xfd, 0xfb, 0xf7);
-const PAPER_RAISED: Color32 = Color32::from_rgb(0xef, 0xe9, 0xdf);
-const PAPER_INPUT: Color32 = Color32::from_rgb(0xff, 0xff, 0xff);
-const INK_PRIMARY: Color32 = Color32::from_rgb(0x1f, 0x1b, 0x16);
-const INK_SECONDARY: Color32 = Color32::from_rgb(0x5e, 0x55, 0x4a);
-const INK_MUTED: Color32 = Color32::from_rgb(0x7b, 0x72, 0x66);
-const HAIRLINE_LIGHT: Color32 = Color32::from_rgb(0xe3, 0xde, 0xd4);
-const SELECTION_LIGHT: Color32 = Color32::from_rgb(0xdc, 0xe8, 0xe6);
-
-// Warm ink (dark)
-const INK_PAGE: Color32 = Color32::from_rgb(0x16, 0x15, 0x13);
-const INK_CARD: Color32 = Color32::from_rgb(0x1c, 0x1a, 0x18);
-const INK_RAISED: Color32 = Color32::from_rgb(0x26, 0x24, 0x21);
-const INK_INPUT: Color32 = Color32::from_rgb(0x12, 0x11, 0x0f);
-const PAPER_TEXT_DARK: Color32 = Color32::from_rgb(0xef, 0xe9, 0xde);
-const PAPER_TEXT2_DARK: Color32 = Color32::from_rgb(0xaa, 0xa3, 0x98);
-const PAPER_TEXT3_DARK: Color32 = Color32::from_rgb(0x8a, 0x84, 0x7a);
-const HAIRLINE_DARK: Color32 = Color32::from_rgb(0x33, 0x31, 0x2e);
-const ACCENT_DARK: Color32 = Color32::from_rgb(0x17, 0xa3, 0x94); // lifted teal for dark
-const SELECTION_DARK: Color32 = Color32::from_rgb(0x12, 0x38, 0x32);
-
-/// Apply the Chibi Mail visuals + spacing for the given theme.
-pub fn apply(ctx: &Context, dark: bool) {
-    let mut visuals = if dark { Visuals::dark() } else { Visuals::light() };
-
-    if dark {
-        visuals.panel_fill = INK_PAGE;
-        visuals.window_fill = INK_CARD;
-        visuals.faint_bg_color = INK_RAISED;
-        visuals.extreme_bg_color = INK_INPUT;
-        visuals.hyperlink_color = ACCENT_DARK;
-        visuals.selection.bg_fill = SELECTION_DARK;
-        visuals.selection.stroke = Stroke::new(1.0, ACCENT_DARK);
-        visuals.widgets.hovered.bg_fill = INK_RAISED;
-        visuals.widgets.hovered.weak_bg_fill = INK_RAISED;
-        visuals.widgets.open.weak_bg_fill = INK_CARD;
-        visuals.window_stroke = Stroke::new(1.0, HAIRLINE_DARK);
-        visuals.window_rounding = Rounding::same(12.0);
-    } else {
-        visuals.panel_fill = PAPER_PAGE;
-        visuals.window_fill = PAPER_CARD;
-        visuals.faint_bg_color = PAPER_RAISED;
-        visuals.extreme_bg_color = PAPER_INPUT;
-        visuals.hyperlink_color = ACCENT;
-        visuals.selection.bg_fill = SELECTION_LIGHT;
-        visuals.selection.stroke = Stroke::new(1.0, ACCENT);
-        visuals.widgets.hovered.bg_fill = PAPER_RAISED;
-        visuals.widgets.hovered.weak_bg_fill = PAPER_RAISED;
-        // Dialog title bars sit on the same warm paper as the body, not a gray band.
-        visuals.widgets.open.weak_bg_fill = PAPER_CARD;
-        visuals.window_stroke = Stroke::new(1.0, HAIRLINE_LIGHT);
-        visuals.window_rounding = Rounding::same(12.0);
+impl Theme {
+    pub fn toggle(self) -> Self {
+        match self {
+            Theme::Light => Theme::Dark,
+            Theme::Dark => Theme::Light,
+        }
     }
 
-    // Consistent control radii across every widget state.
-    visuals.widgets.noninteractive.rounding = Rounding::same(8.0);
-    visuals.widgets.hovered.rounding = Rounding::same(8.0);
-    visuals.widgets.active.rounding = Rounding::same(8.0);
-    visuals.widgets.open.rounding = Rounding::same(8.0);
+    pub fn is_dark(self) -> bool {
+        self == Theme::Dark
+    }
+}
 
+#[derive(Clone, Copy)]
+pub struct Palette {
+    pub bg: Color32,
+    pub panel: Color32,
+    pub panel_alt: Color32,
+    pub sidebar: Color32,
+    pub sidebar_alt: Color32,
+    pub sidebar_text: Color32,
+    pub sidebar_muted: Color32,
+    pub text: Color32,
+    pub muted: Color32,
+    pub faint: Color32,
+    pub border: Color32,
+    pub accent: Color32,
+    pub accent_strong: Color32,
+    pub accent_soft: Color32,
+    pub on_accent: Color32,
+    pub star: Color32,
+    pub success: Color32,
+    pub danger: Color32,
+}
+
+impl Palette {
+    pub fn for_theme(theme: Theme) -> Self {
+        match theme {
+            Theme::Light => Self {
+                bg: Color32::from_rgb(0xf5, 0xf6, 0xf7),
+                panel: Color32::from_rgb(0xff, 0xff, 0xff),
+                panel_alt: Color32::from_rgb(0xec, 0xf0, 0xf3),
+                sidebar: Color32::from_rgb(0x17, 0x23, 0x3c),
+                sidebar_alt: Color32::from_rgb(0x24, 0x32, 0x4d),
+                sidebar_text: Color32::from_rgb(0xf7, 0xf5, 0xef),
+                sidebar_muted: Color32::from_rgb(0xa9, 0xb4, 0xc5),
+                text: Color32::from_rgb(0x20, 0x24, 0x2d),
+                muted: Color32::from_rgb(0x5f, 0x67, 0x72),
+                faint: Color32::from_rgb(0x68, 0x70, 0x80),
+                border: Color32::from_rgb(0xdf, 0xe4, 0xe9),
+                accent: Color32::from_rgb(0xc2, 0x55, 0x40),
+                accent_strong: Color32::from_rgb(0xa9, 0x3e, 0x2e),
+                accent_soft: Color32::from_rgb(0xfc, 0xe9, 0xe2),
+                on_accent: Color32::from_rgb(0xff, 0xff, 0xff),
+                star: Color32::from_rgb(0xb8, 0x7a, 0x18),
+                success: Color32::from_rgb(0x2e, 0x7d, 0x65),
+                danger: Color32::from_rgb(0xb4, 0x3c, 0x3c),
+            },
+            Theme::Dark => Self {
+                bg: Color32::from_rgb(0x11, 0x15, 0x1c),
+                panel: Color32::from_rgb(0x18, 0x1e, 0x28),
+                panel_alt: Color32::from_rgb(0x22, 0x2b, 0x38),
+                sidebar: Color32::from_rgb(0x0d, 0x11, 0x1a),
+                sidebar_alt: Color32::from_rgb(0x1d, 0x27, 0x36),
+                sidebar_text: Color32::from_rgb(0xed, 0xf0, 0xf5),
+                sidebar_muted: Color32::from_rgb(0x9a, 0xa4, 0xb5),
+                text: Color32::from_rgb(0xed, 0xf0, 0xf5),
+                muted: Color32::from_rgb(0x9a, 0xa4, 0xb5),
+                faint: Color32::from_rgb(0x72, 0x7f, 0x91),
+                border: Color32::from_rgb(0x30, 0x3a, 0x49),
+                accent: Color32::from_rgb(0xf2, 0x8c, 0x6b),
+                accent_strong: Color32::from_rgb(0xff, 0xad, 0x94),
+                accent_soft: Color32::from_rgb(0x3a, 0x29, 0x28),
+                on_accent: Color32::from_rgb(0x17, 0x23, 0x3c),
+                star: Color32::from_rgb(0xe0, 0xb4, 0x5a),
+                success: Color32::from_rgb(0x72, 0xc7, 0xa5),
+                danger: Color32::from_rgb(0xf0, 0x8a, 0x8a),
+            },
+        }
+    }
+}
+
+pub fn apply(ctx: &Context, theme: Theme) {
+    let palette = Palette::for_theme(theme);
+    let dark = theme.is_dark();
+    let mut visuals = if dark {
+        Visuals::dark()
+    } else {
+        Visuals::light()
+    };
+    visuals.panel_fill = palette.bg;
+    visuals.window_fill = palette.panel;
+    visuals.faint_bg_color = palette.panel_alt;
+    visuals.extreme_bg_color = palette.panel;
+    visuals.hyperlink_color = palette.accent;
+    visuals.selection.bg_fill = palette.accent_soft;
+    visuals.selection.stroke = Stroke::new(1.0_f32, palette.accent);
+    visuals.window_fill = palette.panel;
+    visuals.window_stroke = Stroke::new(1.0_f32, palette.border);
+    visuals.window_rounding = egui::Rounding::same(16.0);
+    visuals.widgets.noninteractive.bg_fill = palette.panel;
+    visuals.widgets.noninteractive.weak_bg_fill = palette.panel;
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, palette.border);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, palette.muted);
+    visuals.widgets.noninteractive.rounding = egui::Rounding::same(8.0);
+    visuals.widgets.hovered.bg_fill = palette.panel_alt;
+    visuals.widgets.hovered.weak_bg_fill = palette.panel_alt;
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, palette.border);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, palette.text);
+    visuals.widgets.hovered.rounding = egui::Rounding::same(8.0);
+    visuals.widgets.active.bg_fill = palette.accent_soft;
+    visuals.widgets.active.weak_bg_fill = palette.accent_soft;
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, palette.accent);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, palette.text);
+    visuals.widgets.active.rounding = egui::Rounding::same(8.0);
+    visuals.widgets.open.bg_fill = palette.panel_alt;
+    visuals.widgets.open.weak_bg_fill = palette.panel_alt;
+    visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, palette.accent);
+    visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, palette.text);
+    visuals.widgets.open.rounding = egui::Rounding::same(8.0);
     ctx.set_visuals(visuals);
 
+    let mut fonts = FontDefinitions::default();
+    load_font(
+        &mut fonts,
+        "Chibi Sans",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    );
+    load_font(
+        &mut fonts,
+        "Chibi Serif",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
+    );
+    if fonts.font_data.contains_key("Chibi Sans") {
+        fonts.families.insert(
+            FontFamily::Proportional,
+            vec!["Chibi Sans".to_string(), "Ubuntu-Light".to_string()],
+        );
+    }
+    if fonts.font_data.contains_key("Chibi Serif") {
+        fonts.families.insert(
+            FontFamily::Name("Chibi Serif".into()),
+            vec!["Chibi Serif".to_string(), "Chibi Sans".to_string()],
+        );
+    }
+    ctx.set_fonts(fonts);
+
     let mut style = (*ctx.style()).clone();
-    // 4px-grid rhythm: tight inside controls, breathing between groups.
-    style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-    style.spacing.indent = 16.0;
-    style.spacing.button_padding = egui::vec2(12.0, 6.0);
-    style.spacing.window_margin = egui::Margin::same(10.0);
+    style.spacing.item_spacing = egui::vec2(8.0, 8.0);
+    style.spacing.button_padding = egui::vec2(12.0, 7.0);
+    style.spacing.window_margin = egui::Margin::same(12.0);
+    style.text_styles.insert(
+        egui::TextStyle::Body,
+        FontId::new(14.0, FontFamily::Proportional),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Button,
+        FontId::new(13.0, FontFamily::Proportional),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Small,
+        FontId::new(12.0, FontFamily::Proportional),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Monospace,
+        FontId::new(12.0, FontFamily::Monospace),
+    );
     ctx.set_style(style);
 }
 
-/// Clamp a string to at most `max` chars, appending an ellipsis when cut, so a
-/// long message can never overflow a bar or dialog.
-pub fn clamp(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_string()
-    } else {
-        let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
-        out.push('…');
-        out
+fn load_font(fonts: &mut FontDefinitions, name: &str, path: &str) {
+    if let Ok(bytes) = std::fs::read(path) {
+        fonts
+            .font_data
+            .insert(name.to_string(), FontData::from_owned(bytes));
     }
 }
 
-/// Text + surface colors for the current theme, so panels stay consistent.
-#[derive(Clone, Copy)]
-pub struct Colors {
-    pub primary: Color32,
-    pub secondary: Color32,
-    pub muted: Color32,
-    pub accent: Color32,
-    /// Pale accent wash for selected rows / subtle emphasis.
-    pub accent_soft: Color32,
-    /// Raised surface for hover / selected rows and inputs.
-    pub raised: Color32,
-    /// Quiet hairline for borders and separators.
-    pub border: Color32,
+pub fn serif(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("Chibi Serif".into()))
 }
 
-impl Colors {
-    pub fn for_theme(dark: bool) -> Colors {
-        if dark {
-            Colors {
-                primary: PAPER_TEXT_DARK,
-                secondary: PAPER_TEXT2_DARK,
-                muted: PAPER_TEXT3_DARK,
-                accent: ACCENT_DARK,
-                accent_soft: SELECTION_DARK,
-                raised: INK_RAISED,
-                border: HAIRLINE_DARK,
-            }
-        } else {
-            Colors {
-                primary: INK_PRIMARY,
-                secondary: INK_SECONDARY,
-                muted: INK_MUTED,
-                accent: ACCENT,
-                accent_soft: SELECTION_LIGHT,
-                raised: PAPER_RAISED,
-                border: HAIRLINE_LIGHT,
-            }
-        }
+pub fn clamp(value: &str, max_chars: usize) -> String {
+    if value.chars().count() <= max_chars {
+        return value.to_string();
     }
+    let mut result = value
+        .chars()
+        .take(max_chars.saturating_sub(1))
+        .collect::<String>();
+    result.push('…');
+    result
+}
+
+pub fn initials(name: &str) -> String {
+    name.split_whitespace()
+        .filter_map(|part| part.chars().next())
+        .take(2)
+        .collect::<String>()
+        .to_uppercase()
 }

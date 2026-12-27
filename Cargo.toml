@@ -2,7 +2,7 @@
 name = "chibi-mail"
 version = "0.1.0"
 edition = "2021"
-description = "Chibi Mail — a calm, native Rust mail client"
+description = "Chibi Mail — a local-first synthetic mail workspace"
 
 [dependencies]
 eframe = { version = "0.29", features = ["default", "persistence"] }

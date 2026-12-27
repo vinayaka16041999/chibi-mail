@@ -1,144 +1,289 @@
-use egui::epaint::Rounding;
-use egui::{Color32, Rect, RichText, ScrollArea, Stroke, Ui};
+use egui::{Align2, Color32, RichText, ScrollArea, Stroke, Ui};
 
 use crate::app::ChibiApp;
-use crate::types::MessageSummary;
-use crate::ui::{icons, logo, theme};
-use chrono::Datelike;
+use crate::workspace::{Folder, Message};
 
-/// Format an RFC2822 date compactly: time if today, else "Mon d".
-fn format_date(s: &str) -> String {
-    if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(s) {
-        let now = chrono::Local::now();
-        if dt.date_naive() == now.date_naive() {
-            return dt.format("%H:%M").to_string();
-        }
-        return format!("{} {}", dt.format("%b"), dt.day());
-    }
-    s.to_string()
+use super::{icons, logo, theme, widgets};
+
+enum RowAction {
+    Open(String),
+    Star(String),
 }
 
-/// One message row: unread ink-dot, sender+date, subject, snippet.
-fn msg_row(ui: &mut Ui, c: &theme::Colors, m: &MessageSummary, selected: bool) -> bool {
-    let h = 64.0;
-    let (rect, resp) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), h), egui::Sense::click());
+fn paint_text(
+    ui: &Ui,
+    position: egui::Pos2,
+    align: Align2,
+    text: String,
+    size: f32,
+    color: Color32,
+    bold: bool,
+) {
+    let family = if bold {
+        egui::FontFamily::Proportional
+    } else {
+        egui::FontFamily::Proportional
+    };
+    ui.painter().text(
+        position,
+        align,
+        text,
+        egui::FontId::new(size, family),
+        color,
+    );
+}
 
-    let bg = if selected {
-        c.accent_soft
-    } else if resp.hovered() {
-        c.raised
+fn row(
+    ui: &mut Ui,
+    app: &ChibiApp,
+    message: &Message,
+    selected: bool,
+    width: f32,
+) -> Option<RowAction> {
+    let palette = theme::Palette::for_theme(app.appearance);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 108.0), egui::Sense::click());
+    let row_painter = ui.painter().with_clip_rect(rect);
+    let background = if selected {
+        palette.accent_soft
+    } else if response.hovered() {
+        palette.panel_alt
     } else {
         Color32::TRANSPARENT
     };
-    if bg != Color32::TRANSPARENT {
-        ui.painter().rect_filled(rect, Rounding::same(8.0), bg);
+    if background != Color32::TRANSPARENT {
+        row_painter.rect_filled(rect, egui::Rounding::same(12.0), background);
     }
     if selected {
-        let bar = Rect::from_min_max(rect.min, egui::pos2(rect.min.x + 3.0, rect.max.y));
-        ui.painter().rect_filled(bar, Rounding::ZERO, c.accent);
+        row_painter.rect_stroke(
+            rect,
+            egui::Rounding::same(12.0),
+            Stroke::new(1.0_f32, palette.accent),
+        );
     }
 
-    // unread ink-dot column (reserved so text aligns across rows)
-    let mut x = rect.min.x + 12.0;
-    if m.unread {
-        ui.painter()
-            .circle(egui::pos2(x + 3.0, rect.center().y), 3.0, c.accent, Stroke::NONE);
+    if message.unread {
+        row_painter.circle_filled(
+            egui::pos2(rect.min.x + 14.0, rect.center().y),
+            3.5,
+            palette.accent,
+        );
     }
-    x += 14.0;
-
-    let text_rect = Rect::from_min_max(
-        egui::pos2(x, rect.min.y + 8.0),
-        egui::pos2(rect.max.x - 12.0, rect.max.y - 8.0),
+    let avatar_center = egui::pos2(rect.min.x + 42.0, rect.min.y + 32.0);
+    row_painter.circle_filled(
+        avatar_center,
+        17.0,
+        widgets::avatar_color(&message.from_name),
     );
-    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(text_rect));
-    child.spacing_mut().item_spacing.y = 2.0;
-    child.vertical(|ui| {
-        ui.horizontal(|ui| {
-            let sender = if m.from_name.is_empty() {
-                m.from_email.as_str()
-            } else {
-                m.from_name.as_str()
-            };
-            let sc = if m.unread { c.primary } else { c.secondary };
-            let sender_rt = if m.unread {
-                RichText::new(sender).strong().color(sc).size(14.0)
-            } else {
-                RichText::new(sender).color(sc).size(14.0)
-            };
-            ui.label(sender_rt);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(
-                    RichText::new(format_date(&m.date))
-                        .color(c.muted)
-                        .small()
-                        .monospace(),
-                );
-            });
-        });
-        ui.label(RichText::new(&m.subject).color(c.primary).size(13.0));
-        if !m.snippet.is_empty() {
-            ui.label(RichText::new(&m.snippet).color(c.muted).small());
-        }
-    });
+    let initials = theme::initials(&message.from_name);
+    row_painter.text(
+        avatar_center,
+        Align2::CENTER_CENTER,
+        if initials.is_empty() { "?" } else { &initials },
+        egui::FontId::new(11.0, egui::FontFamily::Proportional),
+        Color32::from_rgb(0xff, 0xff, 0xff),
+    );
 
-    resp.clicked()
+    let text_left = rect.min.x + 68.0;
+    let text_right = rect.max.x - 18.0;
+    let sender = if message.from_name.is_empty() {
+        message.from_email.clone()
+    } else {
+        message.from_name.clone()
+    };
+    let sender = theme::clamp(&sender, ((rect.width() - 150.0) / 7.0).max(8.0) as usize);
+    paint_text(
+        ui,
+        egui::pos2(text_left, rect.min.y + 22.0),
+        Align2::LEFT_CENTER,
+        sender,
+        13.0,
+        if message.unread {
+            palette.text
+        } else {
+            palette.muted
+        },
+        message.unread,
+    );
+    let date = widgets::date_label(message.received_at);
+    paint_text(
+        ui,
+        egui::pos2(text_right, rect.min.y + 22.0),
+        Align2::RIGHT_CENTER,
+        date,
+        11.0,
+        palette.faint,
+        false,
+    );
+
+    let subject = theme::clamp(
+        &message.subject,
+        ((rect.width() - 100.0) / 7.0).max(12.0) as usize,
+    );
+    paint_text(
+        ui,
+        egui::pos2(text_left, rect.min.y + 49.0),
+        Align2::LEFT_CENTER,
+        subject,
+        14.0,
+        palette.text,
+        true,
+    );
+    let preview = theme::clamp(
+        &message.preview,
+        ((rect.width() - 96.0) / 6.5).max(16.0) as usize,
+    );
+    paint_text(
+        ui,
+        egui::pos2(text_left, rect.min.y + 76.0),
+        Align2::LEFT_CENTER,
+        preview,
+        12.0,
+        palette.muted,
+        false,
+    );
+    if message.attachment.is_some() {
+        let icon_rect = egui::Rect::from_center_size(
+            egui::pos2(rect.max.x - 27.0, rect.min.y + 73.0),
+            egui::Vec2::splat(14.0),
+        );
+        icons::draw(
+            &row_painter,
+            icon_rect,
+            icons::Icon::Attach,
+            palette.faint,
+            1.4,
+        );
+    }
+
+    let star_rect = egui::Rect::from_center_size(
+        egui::pos2(rect.max.x - 27.0, rect.max.y - 22.0),
+        egui::Vec2::splat(18.0),
+    );
+    let star_response = ui.interact(
+        star_rect,
+        ui.id().with(&message.id).with("star"),
+        egui::Sense::click(),
+    );
+    let star_color = if message.starred {
+        palette.star
+    } else {
+        palette.faint
+    };
+    icons::draw(&row_painter, star_rect, icons::Icon::Star, star_color, 1.4);
+    if star_response.clicked() {
+        eprintln!("star clicked {}", message.id);
+        return Some(RowAction::Star(message.id.clone()));
+    }
+    if response.clicked() {
+        eprintln!("row clicked {}", message.id);
+        return Some(RowAction::Open(message.id.clone()));
+    }
+    None
 }
 
-/// Central panel: search + the message list (or a crafted empty state).
 pub fn show(ui: &mut Ui, app: &mut ChibiApp) {
-    let c = theme::Colors::for_theme(app.dark);
-
-    // --- search row with inline icon ------------------------------------
+    let palette = theme::Palette::for_theme(app.appearance);
+    ui.add_space(20.0);
     ui.horizontal(|ui| {
-        let (ir, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
-        icons::draw(ui.painter(), ir, icons::Icon::Search, c.muted, 1.6);
-        ui.add_space(6.0);
-        let resp = ui.add(
-            egui::TextEdit::singleline(&mut app.search_query)
-                .hint_text("Search")
-                .desired_width(f32::INFINITY),
-        );
-        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-            app.run_search();
-        }
+        ui.add_space(24.0);
+        let count = app.workspace.visible_messages().len();
+        let count_label = if count == 1 {
+            "1 conversation".to_string()
+        } else {
+            format!("{} conversations", count)
+        };
+        ui.label(RichText::new(count_label).color(palette.muted).size(12.0));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.add_space(24.0);
+            ui.label(
+                RichText::new("Newest first")
+                    .color(palette.faint)
+                    .size(11.0),
+            );
+        });
+        ui.add_space(12.0);
     });
-    ui.add_space(6.0);
+    ui.add_space(8.0);
 
-    if app.messages.is_empty() {
-        // Center the empty state in the space below the search bar.
-        let gap = (ui.available_height() - 104.0).max(0.0) / 2.0;
+    let messages = app
+        .workspace
+        .visible_messages()
+        .into_iter()
+        .cloned()
+        .collect::<Vec<_>>();
+    if messages.is_empty() {
+        let gap = (ui.available_height() - 260.0).max(24.0) / 2.0;
         ui.add_space(gap);
         ui.vertical_centered(|ui| {
-            logo::mark(ui, 44.0);
-            ui.add_space(12.0);
-            let msg = if app.selected_account.is_none() {
-                "Select an account to begin"
+            logo::mark(ui, 52.0, palette.panel_alt, palette.faint);
+            ui.add_space(16.0);
+            let title = if app.workspace.search.trim().is_empty() {
+                "Nothing here yet"
             } else {
-                "No messages in this mailbox"
+                "No matching messages"
             };
-            ui.label(RichText::new(msg).color(c.secondary).size(15.0));
-            ui.add_space(4.0);
             ui.label(
-                RichText::new("New mail will appear here as it arrives.")
-                    .color(c.muted)
-                    .small(),
+                RichText::new(title)
+                    .font(theme::serif(22.0))
+                    .color(palette.text),
             );
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(if app.workspace.search.trim().is_empty() {
+                    "Messages in this folder will appear here."
+                } else {
+                    "Try another name or a different search."
+                })
+                .color(palette.muted)
+                .size(13.0),
+            );
+            ui.add_space(16.0);
+            if !app.workspace.search.trim().is_empty() {
+                if widgets::button(ui, "Clear search", &palette, widgets::ButtonKind::Secondary) {
+                    app.workspace.search.clear();
+                }
+            } else if app.workspace.folder != Folder::Inbox {
+                if widgets::button(ui, "Go to Inbox", &palette, widgets::ButtonKind::Secondary) {
+                    app.set_folder(Folder::Inbox);
+                }
+            }
         });
         return;
     }
 
-    ScrollArea::vertical().show(ui, |ui| {
-        let mut to_select: Option<usize> = None;
-        for (i, m) in app.messages.clone().iter().enumerate() {
-            let selected = app.selected_message == Some(i);
-            if msg_row(ui, &c, m, selected) {
-                to_select = Some(i);
+    ScrollArea::vertical()
+        .id_salt("message-list-scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.add_space(4.0);
+            let row_width = (ui.available_width() - 32.0).max(160.0);
+            let mut action = None;
+            for (index, message) in messages.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.add_space(16.0);
+                    if let Some(row_action) = row(
+                        ui,
+                        app,
+                        message,
+                        app.workspace.selected_id.as_deref() == Some(message.id.as_str()),
+                        row_width,
+                    ) {
+                        action = Some(row_action);
+                    }
+                    ui.add_space(16.0);
+                });
+                if index + 1 < messages.len() {
+                    ui.add_space(6.0);
+                }
             }
-            ui.add_space(2.0);
-        }
-        if let Some(i) = to_select {
-            app.select_message(i);
-        }
-    });
+            match action {
+                Some(RowAction::Open(id)) => app.select_message(&id),
+                Some(RowAction::Star(id)) => {
+                    app.workspace.toggle_star(&id);
+                    app.notify("Star updated locally");
+                }
+                None => {}
+            }
+        });
+    ui.add_space(16.0);
 }
