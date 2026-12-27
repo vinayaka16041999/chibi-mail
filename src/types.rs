@@ -235,6 +235,7 @@ pub enum ThemeMode {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Settings {
     pub theme: ThemeMode,
     /// Seconds between background syncs.

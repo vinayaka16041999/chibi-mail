@@ -178,7 +178,7 @@ pub fn show(ui: &mut Ui, app: &mut ChibiApp) {
                         ui.add_space(2.0);
                         ui.label(
                             RichText::new(if app.live {
-                                "Isolated config && SQLite"
+                                "Local profile & SQLite"
                             } else {
                                 "Messages stay on this device"
                             })

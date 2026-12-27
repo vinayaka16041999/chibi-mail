@@ -133,7 +133,7 @@ impl ChibiApp {
                 self.live_status = if self.live_accounts.is_empty() {
                     "No accounts configured · add one in Settings".to_string()
                 } else {
-                    "Live mail · isolated profile".to_string()
+                    "Live mail · saved profile".to_string()
                 };
                 if self.live_account_id.is_some() {
                     self.refresh_live_mailboxes();
@@ -581,7 +581,7 @@ impl ChibiApp {
             Ok(()) => {
                 self.compose_open = false;
                 self.compose_error = None;
-                self.notify("Draft saved to the isolated SQLite database");
+                self.notify("Draft saved to the local SQLite database");
             }
             Err(error) => self.compose_error = Some(error),
         }

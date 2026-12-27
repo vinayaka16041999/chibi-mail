@@ -187,11 +187,12 @@ pub fn show(ui: &mut Ui, app: &mut ChibiApp) {
     ui.horizontal(|ui| {
         ui.add_space(24.0);
         let count = app.workspace.visible_messages().len();
-        ui.label(
-            RichText::new(format!("{} conversations", count))
-                .color(palette.muted)
-                .size(12.0),
-        );
+        let count_label = if count == 1 {
+            "1 conversation".to_string()
+        } else {
+            format!("{} conversations", count)
+        };
+        ui.label(RichText::new(count_label).color(palette.muted).size(12.0));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.add_space(24.0);
             ui.label(

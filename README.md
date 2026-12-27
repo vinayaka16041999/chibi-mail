@@ -8,11 +8,17 @@ Chibi Mail is a desktop mail workspace written in Rust with `egui`/`eframe`.
 cargo run -- --demo
 ```
 
-Demo mode is the default and uses synthetic, in-memory messages. It does not read account configuration, request credentials, contact mail servers, or send email. **Send demo** validates a message and stores it in the local Sent folder; **Save draft** stores a local draft.
+`--demo` uses synthetic, in-memory messages. It does not read account configuration, request credentials, contact mail servers, or send email. **Send demo** validates a message and stores it in the local Sent folder; **Save draft** stores a local draft.
 
 ## Live mode and isolated paths
 
-Live mode reconnects the IMAP, SMTP, OAuth, MIME, and SQLite backends. It requires explicit configuration and database paths and never falls back to a default profile:
+With no flags, Chibi Mail opens the saved profile in the platform project data directory (`.local/share/chibimail` on Linux). It reconnects the IMAP, SMTP, OAuth, MIME, and SQLite backends using `config.json` and `chibi-mail.db` in that directory:
+
+```bash
+cargo run
+```
+
+`--live` explicitly selects the same live mode. For isolated testing, pass both profile paths with `--live`:
 
 ```bash
 cargo run -- --live \

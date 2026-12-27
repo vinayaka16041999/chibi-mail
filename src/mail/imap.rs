@@ -526,3 +526,46 @@ pub async fn sync(state: Arc<AppState>, account_id: String) -> Result<()> {
     .await
     .map_err(|e| MailError::Other(format!("task join: {e}")))?
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{infer_role, parse_summary, Xoauth2};
+    use crate::types::MailboxRole;
+    use imap::types::Flag;
+    use imap::Authenticator as _;
+
+    #[test]
+    fn xoauth2_response_uses_rfc7628_delimiters() {
+        let auth = Xoauth2 {
+            user: "test@example.test".to_string(),
+            token: "not-a-real-token".to_string(),
+        };
+        let response = auth.process(&[]);
+        assert_eq!(
+            String::from_utf8(response).unwrap(),
+            "user=test@example.test\x01auth=Bearer not-a-real-token\x01\x01"
+        );
+    }
+
+    #[test]
+    fn imap_header_and_flags_become_a_summary() {
+        let raw = b"From: Alice <alice@example.test>\r\n\
+To: Bob <bob@example.test>\r\n\
+Subject: IMAP flow\r\n\
+Date: Sun, 27 Dec 2026 07:00:00 +0000\r\n\
+Message-ID: <imap@example.test>\r\n\r\n";
+        let summary = parse_summary(raw, 42, "INBOX", &[Flag::Seen, Flag::Flagged]).unwrap();
+        assert_eq!(summary.uid, 42);
+        assert_eq!(summary.subject, "IMAP flow");
+        assert_eq!(summary.from_email, "alice@example.test");
+        assert!(!summary.unread);
+        assert!(summary.flagged);
+    }
+
+    #[test]
+    fn gmail_mailbox_roles_are_recognized() {
+        assert_eq!(infer_role("[Gmail]/All Mail"), MailboxRole::All);
+        assert_eq!(infer_role("[Gmail]/Sent Mail"), MailboxRole::Sent);
+        assert_eq!(infer_role("INBOX"), MailboxRole::Inbox);
+    }
+}

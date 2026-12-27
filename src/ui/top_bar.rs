@@ -4,6 +4,21 @@ use crate::app::ChibiApp;
 
 use super::{icons, theme, widgets};
 
+fn compact_subtitle(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("invalid_grant") || lower.contains("token has been expired or revoked") {
+        return "Sign-in expired · reconnect in Settings".to_string();
+    }
+    let single = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if single.chars().count() > 56 {
+        let mut s: String = single.chars().take(55).collect();
+        s.push('…');
+        s
+    } else {
+        single
+    }
+}
+
 pub fn show(ui: &mut Ui, app: &mut ChibiApp) {
     let palette = theme::Palette::for_theme(app.appearance);
     ui.horizontal(|ui| {
@@ -15,7 +30,7 @@ pub fn show(ui: &mut Ui, app: &mut ChibiApp) {
                 .color(palette.text),
         );
         ui.add_space(12.0);
-        let subtitle = if !app.workspace.search.trim().is_empty() {
+        let raw_subtitle = if !app.workspace.search.trim().is_empty() {
             format!("Results for “{}”", app.workspace.search.trim())
         } else if app.live {
             app.live_status.clone()
@@ -27,7 +42,19 @@ pub fn show(ui: &mut Ui, app: &mut ChibiApp) {
         } else {
             "Synthetic workspace · no network".to_string()
         };
-        ui.label(RichText::new(subtitle).color(palette.muted).size(12.0));
+        let short_subtitle = compact_subtitle(&raw_subtitle);
+        let is_auth_err = short_subtitle.starts_with("Sign-in expired");
+        let sub_color = if is_auth_err {
+            palette.accent
+        } else {
+            palette.muted
+        };
+        let sub_resp = ui.add(
+            egui::Label::new(RichText::new(&short_subtitle).color(sub_color).size(12.0)).truncate(),
+        );
+        if short_subtitle != raw_subtitle {
+            sub_resp.on_hover_text(&raw_subtitle);
+        }
 
         ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
             if widgets::icon_button(ui, icons::Icon::Settings, "Settings", &palette, 18.0) {
@@ -63,4 +90,27 @@ pub fn show(ui: &mut Ui, app: &mut ChibiApp) {
         });
         ui.add_space(16.0);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compact_subtitle;
+
+    #[test]
+    fn expired_oauth_error_becomes_friendly_single_line() {
+        let raw = "Live mail: authentication failed: refresh endpoint returned 400 Bad Request: {\n  \"error\": \"invalid_grant\",\n  \"error_description\": \"Token has been expired or revoked.\"\n}";
+        assert_eq!(
+            compact_subtitle(raw),
+            "Sign-in expired · reconnect in Settings"
+        );
+    }
+
+    #[test]
+    fn long_multiline_status_is_flattened_and_truncated() {
+        let raw = "Live mail: something\nwent wrong with a very long status message that should stay on one line";
+        let got = compact_subtitle(raw);
+        assert!(!got.contains('\n'));
+        assert!(got.ends_with('…'));
+        assert!(got.chars().count() <= 56);
+    }
 }

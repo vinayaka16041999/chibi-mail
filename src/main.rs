@@ -20,6 +20,16 @@ enum LaunchMode {
     },
 }
 
+fn default_profile_paths() -> Result<(PathBuf, PathBuf), String> {
+    let project = directories::ProjectDirs::from("app", "chibi", "ChibiMail")
+        .ok_or_else(|| "could not determine the Chibi Mail profile directory".to_string())?;
+    let profile_dir = project.data_dir().to_path_buf();
+    Ok((
+        profile_dir.join("config.json"),
+        profile_dir.join("chibi-mail.db"),
+    ))
+}
+
 fn parse_args(args: impl IntoIterator<Item = String>) -> Result<LaunchMode, String> {
     let mut args = args.into_iter();
     let mut demo = false;
@@ -58,20 +68,33 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<LaunchMode, Stri
     if demo && live {
         return Err("choose either --demo or --live".to_string());
     }
-    if !live {
-        if config_dir.is_some() || db_dir.is_some() || db_path.is_some() {
-            return Err("config/database overrides require --live".to_string());
+    let has_path_overrides = config_dir.is_some() || db_dir.is_some() || db_path.is_some();
+    if demo {
+        if has_path_overrides {
+            return Err("config/database overrides cannot be used with --demo".to_string());
         }
         return Ok(LaunchMode::Demo);
     }
+    if !live && has_path_overrides {
+        return Err("config/database overrides require --live".to_string());
+    }
+
+    let env_config = std::env::var_os("CHIBI_MAIL_CONFIG_DIR").map(PathBuf::from);
+    let env_db = std::env::var_os("CHIBI_MAIL_DB_DIR").map(PathBuf::from);
+    let use_default_profile =
+        env_config.is_none() && env_db.is_none() && (!live || !has_path_overrides);
+    if use_default_profile {
+        let (config_path, db_path) = default_profile_paths()?;
+        return Ok(LaunchMode::Live {
+            config_path,
+            db_path,
+        });
+    }
 
     let config_dir = config_dir
-        .or_else(|| std::env::var_os("CHIBI_MAIL_CONFIG_DIR").map(PathBuf::from))
+        .or(env_config)
         .ok_or_else(|| "live mode requires --config-dir (or CHIBI_MAIL_CONFIG_DIR)".to_string())?;
-    let db_path = match (
-        db_path,
-        db_dir.or_else(|| std::env::var_os("CHIBI_MAIL_DB_DIR").map(PathBuf::from)),
-    ) {
+    let db_path = match (db_path, db_dir.or(env_db)) {
         (Some(path), _) => path,
         (None, Some(dir)) => dir.join("chibi-mail.db"),
         (None, None) => {
@@ -87,7 +110,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<LaunchMode, Stri
 }
 
 fn print_help() {
-    println!("Chibi Mail\n\nUsage:\n  chibi-mail [--demo]\n  chibi-mail --live --config-dir <dir> --db-dir <dir>\n  chibi-mail --live --config-dir <dir> --db-path <file>\n\nDemo mode uses synthetic in-memory mail. Live mode requires explicit isolated config and database paths and never selects a default profile.");
+    println!("Chibi Mail\n\nUsage:\n  chibi-mail [--demo]\n  chibi-mail [--live] [--config-dir <dir> --db-dir <dir>]\n  chibi-mail [--live] [--config-dir <dir> --db-path <file>]\n\nWith no flags, Chibi Mail opens the saved profile in the platform project data directory.\n--demo uses synthetic in-memory mail. --live selects live mail; path overrides require --live.\nSet CHIBI_MAIL_OFFLINE=1 for network-free access to an isolated live profile.");
 }
 
 fn main() -> eframe::Result<()> {
@@ -139,14 +162,42 @@ fn main() -> eframe::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_args, LaunchMode};
+    use super::{default_profile_paths, parse_args, LaunchMode};
 
     #[test]
-    fn demo_is_the_default_mode() {
+    fn demo_mode_is_explicit() {
         assert!(matches!(
-            parse_args(Vec::<String>::new()),
+            parse_args(["--demo".to_string()]),
             Ok(LaunchMode::Demo)
         ));
+    }
+
+    #[test]
+    fn no_flags_select_live_default_profile() {
+        let mode = parse_args(Vec::<String>::new()).unwrap();
+        match mode {
+            LaunchMode::Live {
+                config_path,
+                db_path,
+            } => {
+                if std::env::var_os("CHIBI_MAIL_CONFIG_DIR").is_none()
+                    && std::env::var_os("CHIBI_MAIL_DB_DIR").is_none()
+                {
+                    let (expected_config, expected_db) = default_profile_paths().unwrap();
+                    assert_eq!(config_path, expected_config);
+                    assert_eq!(db_path, expected_db);
+                }
+                assert!(config_path.ends_with("config.json"));
+                assert!(db_path.ends_with("chibi-mail.db"));
+            }
+            LaunchMode::Demo => panic!("default launch selected demo mode"),
+        }
+    }
+
+    #[test]
+    fn explicit_live_mode_can_use_default_profile() {
+        let mode = parse_args(["--live".to_string()]).unwrap();
+        assert!(matches!(mode, LaunchMode::Live { .. }));
     }
 
     #[test]
@@ -179,5 +230,15 @@ mod tests {
             }
             LaunchMode::Demo => panic!("live mode was not selected"),
         }
+    }
+
+    #[test]
+    fn path_overrides_still_require_live_mode() {
+        let result = parse_args(
+            ["--config-dir", "/tmp/chibi-config-test"]
+                .into_iter()
+                .map(str::to_string),
+        );
+        assert!(result.is_err());
     }
 }

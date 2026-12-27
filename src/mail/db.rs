@@ -704,4 +704,48 @@ mod tests {
         db.clear_mailbox("account", "INBOX").unwrap();
         assert!(db.get_message("account", "INBOX", 7).unwrap().is_none());
     }
+
+    #[test]
+    fn legacy_attachment_schema_is_upgraded_without_losing_rows() {
+        let path = std::env::temp_dir().join(format!(
+            "chibi-mail-legacy-schema-{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE attachments (
+                    account_id TEXT NOT NULL,
+                    mailbox TEXT NOT NULL,
+                    uid INTEGER NOT NULL,
+                    part_id TEXT NOT NULL,
+                    filename TEXT NOT NULL DEFAULT '',
+                    mime TEXT NOT NULL DEFAULT '',
+                    size INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY(account_id, mailbox, uid, part_id)
+                );
+                INSERT INTO attachments
+                    (account_id, mailbox, uid, part_id, filename, mime, size)
+                VALUES ('account', 'INBOX', 7, '0', 'hello.bin', 'application/octet-stream', 4);",
+            )
+            .unwrap();
+        }
+        {
+            let db = Db::open(&path).unwrap();
+            let mut stmt = db.conn.prepare("PRAGMA table_info(attachments)").unwrap();
+            let columns = stmt
+                .query_map([], |row| row.get::<_, String>(1))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            assert!(columns.iter().any(|column| column == "data"));
+            let count: i64 = db
+                .conn
+                .query_row("SELECT COUNT(*) FROM attachments", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(count, 1);
+        }
+        let _ = std::fs::remove_file(&path);
+    }
 }
