@@ -20,7 +20,7 @@ fn paint_text(
     bold: bool,
 ) {
     let family = if bold {
-        egui::FontFamily::Proportional
+        theme::bold_family()
     } else {
         egui::FontFamily::Proportional
     };
@@ -41,7 +41,10 @@ fn row(
     width: f32,
 ) -> Option<RowAction> {
     let palette = theme::Palette::for_theme(app.appearance);
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 108.0), egui::Sense::click());
+    let compact = app.density_compact;
+    let row_height = if compact { 78.0 } else { 108.0 };
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(width, row_height), egui::Sense::click());
     let row_painter = ui.painter().with_clip_rect(rect);
     let background = if selected {
         palette.accent_soft
@@ -68,10 +71,13 @@ fn row(
             palette.accent,
         );
     }
-    let avatar_center = egui::pos2(rect.min.x + 42.0, rect.min.y + 32.0);
+    let avatar_radius = if compact { 14.0 } else { 17.0 };
+    let avatar_x = if rect.width() < 240.0 { 30.0 } else { 42.0 };
+    let avatar_y = if compact { 28.0 } else { 32.0 };
+    let avatar_center = egui::pos2(rect.min.x + avatar_x, rect.min.y + avatar_y);
     row_painter.circle_filled(
         avatar_center,
-        17.0,
+        avatar_radius,
         widgets::avatar_color(&message.from_name),
     );
     let initials = theme::initials(&message.from_name);
@@ -83,17 +89,26 @@ fn row(
         Color32::from_rgb(0xff, 0xff, 0xff),
     );
 
-    let text_left = rect.min.x + 68.0;
-    let text_right = rect.max.x - 18.0;
+    let text_left = rect.min.x + if rect.width() < 240.0 { 54.0 } else { 68.0 };
+    let text_right = rect.max.x - 64.0;
+    let text_width = (text_right - text_left).max(1.0);
+    let sender_y = if compact { 18.0 } else { 22.0 };
+    let subject_y = if compact { 41.0 } else { 49.0 };
+    let preview_y = if compact { 62.0 } else { 76.0 };
     let sender = if message.from_name.is_empty() {
         message.from_email.clone()
     } else {
         message.from_name.clone()
     };
-    let sender = theme::clamp(&sender, ((rect.width() - 150.0) / 7.0).max(8.0) as usize);
+    let date = widgets::date_label(message.received_at);
+    let date_width = (date.chars().count() as f32 * 6.0)
+        .min(text_width * 0.45)
+        .max(20.0);
+    let sender_width = (text_width - date_width - 8.0).max(12.0);
+    let sender = theme::clamp(&sender, (sender_width / 7.0).max(4.0) as usize);
     paint_text(
         ui,
-        egui::pos2(text_left, rect.min.y + 22.0),
+        egui::pos2(text_left, rect.min.y + sender_y),
         Align2::LEFT_CENTER,
         sender,
         13.0,
@@ -104,10 +119,9 @@ fn row(
         },
         message.unread,
     );
-    let date = widgets::date_label(message.received_at);
     paint_text(
         ui,
-        egui::pos2(text_right, rect.min.y + 22.0),
+        egui::pos2(text_right, rect.min.y + sender_y),
         Align2::RIGHT_CENTER,
         date,
         11.0,
@@ -115,35 +129,29 @@ fn row(
         false,
     );
 
-    let subject = theme::clamp(
-        &message.subject,
-        ((rect.width() - 100.0) / 7.0).max(12.0) as usize,
-    );
+    let subject = theme::clamp(&message.subject, (text_width / 7.0).max(4.0) as usize);
     paint_text(
         ui,
-        egui::pos2(text_left, rect.min.y + 49.0),
+        egui::pos2(text_left, rect.min.y + subject_y),
         Align2::LEFT_CENTER,
         subject,
         14.0,
         palette.text,
         true,
     );
-    let preview = theme::clamp(
-        &message.preview,
-        ((rect.width() - 96.0) / 6.5).max(16.0) as usize,
-    );
+    let preview = theme::clamp(&message.preview, (text_width / 6.5).max(6.0) as usize);
     paint_text(
         ui,
-        egui::pos2(text_left, rect.min.y + 76.0),
+        egui::pos2(text_left, rect.min.y + preview_y),
         Align2::LEFT_CENTER,
         preview,
         12.0,
         palette.muted,
         false,
     );
-    if message.attachment.is_some() {
+    if message.has_attachment || !message.attachments.is_empty() {
         let icon_rect = egui::Rect::from_center_size(
-            egui::pos2(rect.max.x - 27.0, rect.min.y + 73.0),
+            egui::pos2(rect.max.x - 48.0, rect.min.y + preview_y),
             egui::Vec2::splat(14.0),
         );
         icons::draw(
@@ -156,7 +164,7 @@ fn row(
     }
 
     let star_rect = egui::Rect::from_center_size(
-        egui::pos2(rect.max.x - 27.0, rect.max.y - 22.0),
+        egui::pos2(rect.max.x - 24.0, rect.min.y + sender_y),
         egui::Vec2::splat(18.0),
     );
     let star_response = ui.interact(
@@ -171,11 +179,9 @@ fn row(
     };
     icons::draw(&row_painter, star_rect, icons::Icon::Star, star_color, 1.4);
     if star_response.clicked() {
-        eprintln!("star clicked {}", message.id);
         return Some(RowAction::Star(message.id.clone()));
     }
     if response.clicked() {
-        eprintln!("row clicked {}", message.id);
         return Some(RowAction::Open(message.id.clone()));
     }
     None
@@ -241,11 +247,13 @@ pub fn show(ui: &mut Ui, app: &mut ChibiApp) {
             if !app.workspace.search.trim().is_empty() {
                 if widgets::button(ui, "Clear search", &palette, widgets::ButtonKind::Secondary) {
                     app.workspace.search.clear();
+                    app.workspace.live_search_active = false;
+                    app.search_live();
                 }
-            } else if app.workspace.folder != Folder::Inbox {
-                if widgets::button(ui, "Go to Inbox", &palette, widgets::ButtonKind::Secondary) {
-                    app.set_folder(Folder::Inbox);
-                }
+            } else if app.workspace.folder != Folder::Inbox
+                && widgets::button(ui, "Go to Inbox", &palette, widgets::ButtonKind::Secondary)
+            {
+                app.set_folder(Folder::Inbox);
             }
         });
         return;
@@ -278,10 +286,7 @@ pub fn show(ui: &mut Ui, app: &mut ChibiApp) {
             }
             match action {
                 Some(RowAction::Open(id)) => app.select_message(&id),
-                Some(RowAction::Star(id)) => {
-                    app.workspace.toggle_star(&id);
-                    app.notify("Star updated locally");
-                }
+                Some(RowAction::Star(id)) => app.toggle_star(&id),
                 None => {}
             }
         });

@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::Path;
 
 use rusqlite::{params, Connection};
@@ -50,15 +51,19 @@ impl Db {
                 from_name      TEXT    NOT NULL DEFAULT '',
                 from_email     TEXT    NOT NULL DEFAULT '',
                 "to"           TEXT    NOT NULL DEFAULT '',
+                cc             TEXT    NOT NULL DEFAULT '',
                 subject        TEXT    NOT NULL DEFAULT '',
                 snippet        TEXT    NOT NULL DEFAULT '',
                 date           TEXT    NOT NULL DEFAULT '',
+                date_ts        INTEGER NOT NULL DEFAULT 0,
                 unread         INTEGER NOT NULL DEFAULT 0,
                 flagged        INTEGER NOT NULL DEFAULT 0,
                 has_attachment INTEGER NOT NULL DEFAULT 0,
                 body_text      TEXT,
                 body_html      TEXT,
                 message_id     TEXT,
+                in_reply_to    TEXT    NOT NULL DEFAULT '',
+                references_json TEXT   NOT NULL DEFAULT '[]',
                 PRIMARY KEY(account_id, mailbox, uid)
             );
 
@@ -93,6 +98,30 @@ impl Db {
                 ON drafts(account_id);
             "#,
         )?;
+
+        for ddl in [
+            "ALTER TABLE messages ADD COLUMN date_ts INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE messages ADD COLUMN cc TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE messages ADD COLUMN in_reply_to TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE messages ADD COLUMN references_json TEXT NOT NULL DEFAULT '[]'",
+        ] {
+            if let Err(error) = self.conn.execute(ddl, []) {
+                let duplicate = error
+                    .to_string()
+                    .to_ascii_lowercase()
+                    .contains("duplicate column");
+                if !duplicate {
+                    return Err(error.into());
+                }
+            }
+        }
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_messages_account_mailbox_date
+             ON messages(account_id, mailbox, date_ts DESC, uid DESC)",
+            [],
+        )?;
+        self.backfill_message_dates()?;
+
         let _ = self
             .conn
             .execute("ALTER TABLE attachments ADD COLUMN data BLOB", []);
@@ -137,6 +166,32 @@ impl Db {
         Ok(())
     }
 
+    fn backfill_message_dates(&self) -> Result<()> {
+        let updates = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT rowid, date FROM messages WHERE date_ts = 0 AND date != ''")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?;
+            let mut updates = Vec::new();
+            for row in rows {
+                let (rowid, date) = row?;
+                if let Some(date_ts) = crate::mail::mime::parse_mail_date_ts(&date) {
+                    updates.push((date_ts, rowid));
+                }
+            }
+            updates
+        };
+        for (date_ts, rowid) in updates {
+            self.conn.execute(
+                "UPDATE messages SET date_ts = ?1 WHERE rowid = ?2",
+                params![date_ts, rowid],
+            )?;
+        }
+        Ok(())
+    }
+
     /// Whether the FTS5 index table exists (and is therefore usable).
     fn fts_available(&self) -> Result<bool> {
         let n: i64 = self.conn.query_row(
@@ -156,6 +211,14 @@ impl Db {
             .map(|tok| format!("\"{}\"", tok.replace('"', "\"\"")))
             .collect::<Vec<_>>()
             .join(" ")
+    }
+
+    fn like_pattern(query: &str) -> String {
+        let escaped = query
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        format!("%{escaped}%")
     }
 
     /// Map a result row (uid, thread_id, mailbox, from_name, from_email, to,
@@ -190,23 +253,29 @@ impl Db {
         body_text: Option<&str>,
         body_html: Option<&str>,
     ) -> Result<()> {
+        let date_ts = crate::mail::mime::parse_mail_date_ts(&m.date).unwrap_or(0);
         self.conn.execute(
             r#"
             INSERT INTO messages
                 (account_id, mailbox, uid, thread_id, from_name, from_email, "to", subject,
-                 snippet, date, unread, flagged, has_attachment, body_text, body_html, message_id)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                 snippet, date, unread, flagged, has_attachment, body_text, body_html, message_id,
+                 date_ts)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
             ON CONFLICT(account_id, mailbox, uid) DO UPDATE SET
                 thread_id      = excluded.thread_id,
                 from_name      = excluded.from_name,
                 from_email     = excluded.from_email,
                 "to"           = excluded."to",
                 subject        = excluded.subject,
-                snippet        = excluded.snippet,
+                snippet        = CASE
+                    WHEN messages.snippet <> '' THEN messages.snippet
+                    ELSE excluded.snippet
+                END,
                 date           = excluded.date,
+                date_ts        = excluded.date_ts,
                 unread         = excluded.unread,
                 flagged        = excluded.flagged,
-                has_attachment = excluded.has_attachment,
+                has_attachment = MAX(messages.has_attachment, excluded.has_attachment),
                 body_text      = COALESCE(excluded.body_text, messages.body_text),
                 body_html      = COALESCE(excluded.body_html, messages.body_html),
                 message_id     = COALESCE(excluded.message_id, messages.message_id)
@@ -228,6 +297,7 @@ impl Db {
                 body_text,
                 body_html,
                 None::<&str>,
+                date_ts,
             ],
         )?;
         Ok(())
@@ -242,7 +312,7 @@ impl Db {
             from_email: message.from_email.clone(),
             to: message.to.clone(),
             subject: message.subject.clone(),
-            snippet: String::new(),
+            snippet: crate::mail::mime::snippet(&message.body_text, &message.body_html),
             date: message.date.clone(),
             unread: message.unread,
             flagged: message.flagged,
@@ -254,9 +324,20 @@ impl Db {
             Some(&message.body_text),
             Some(&message.body_html),
         )?;
+        let references_json = serde_json::to_string(&message.references)?;
         self.conn.execute(
-            "UPDATE messages SET message_id = ?1 WHERE account_id = ?2 AND mailbox = ?3 AND uid = ?4",
-            params![message.message_id, account_id, message.mailbox, message.uid as i64],
+            "UPDATE messages
+             SET message_id = ?1, cc = ?2, in_reply_to = ?3, references_json = ?4
+             WHERE account_id = ?5 AND mailbox = ?6 AND uid = ?7",
+            params![
+                message.message_id.as_str(),
+                message.cc.as_str(),
+                message.in_reply_to.as_str(),
+                references_json,
+                account_id,
+                message.mailbox,
+                message.uid as i64,
+            ],
         )?;
         for attachment in &message.attachments {
             self.conn.execute(
@@ -310,9 +391,8 @@ impl Db {
 
     /// Reconstruct a full [`Message`] from the cache for offline reading.
     ///
-    /// Returns `None` when the message is not cached. Fields not stored in the
-    /// cache schema (`cc`, `in_reply_to`, `references`) come back empty; the
-    /// attachments list is metadata-only (`data` is `None`).
+    /// Returns `None` when the message is not cached. The attachments list is
+    /// metadata-only (`data` is `None`).
     pub fn get_message(
         &self,
         account_id: &str,
@@ -321,8 +401,8 @@ impl Db {
     ) -> Result<Option<Message>> {
         let mut stmt = self.conn.prepare(
             r#"
-            SELECT thread_id, from_name, from_email, "to", subject, date, message_id,
-                   body_text, body_html, unread, flagged
+            SELECT thread_id, from_name, from_email, "to", cc, subject, date, message_id,
+                   in_reply_to, references_json, body_text, body_html, unread, flagged
             FROM messages
             WHERE account_id = ?1 AND mailbox = ?2 AND uid = ?3
             "#,
@@ -331,6 +411,8 @@ impl Db {
         let Some(row) = rows.next()? else {
             return Ok(None);
         };
+        let references_json: String = row.get("references_json")?;
+        let references = serde_json::from_str(&references_json).unwrap_or_default();
         let msg = Message {
             uid,
             thread_id: row.get("thread_id")?,
@@ -338,14 +420,14 @@ impl Db {
             from_name: row.get("from_name")?,
             from_email: row.get("from_email")?,
             to: row.get("to")?,
-            cc: String::new(),
+            cc: row.get("cc")?,
             subject: row.get("subject")?,
             date: row.get("date")?,
             message_id: row
                 .get::<_, Option<String>>("message_id")?
                 .unwrap_or_default(),
-            in_reply_to: String::new(),
-            references: Vec::new(),
+            in_reply_to: row.get("in_reply_to")?,
+            references,
             body_text: row
                 .get::<_, Option<String>>("body_text")?
                 .unwrap_or_default(),
@@ -372,16 +454,117 @@ impl Db {
                     unread, flagged, has_attachment
              FROM messages
              WHERE account_id = ?1 AND mailbox = ?2
-             ORDER BY date DESC, rowid DESC
+             ORDER BY date_ts DESC, uid DESC, rowid DESC
              LIMIT ?3 OFFSET ?4",
         )?;
         let rows = stmt.query_map(
             params![account_id, mailbox, limit as i64, offset as i64],
-            |row| Self::summary_from_row(row),
+            Self::summary_from_row,
         )?;
         let mut out = Vec::new();
         for m in rows {
             out.push(m?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_distinct_mailboxes(&self, account_id: &str) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT mailbox FROM messages WHERE account_id = ?1 ORDER BY mailbox",
+        )?;
+        let rows = stmt.query_map(params![account_id], |row| row.get(0))?;
+        let mut mailboxes = Vec::new();
+        for mailbox in rows {
+            mailboxes.push(mailbox?);
+        }
+        Ok(mailboxes)
+    }
+
+    /// List starred messages, excluding folders that are not normal mailboxes.
+    pub fn list_starred(&self, account_id: &str, limit: u32) -> Result<Vec<MessageSummary>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT uid, thread_id, mailbox, from_name, from_email, "to", subject, snippet, date,
+                   unread, flagged, has_attachment, message_id
+            FROM messages
+            WHERE account_id = ?1 AND flagged = 1
+              AND instr(lower(mailbox), 'trash') = 0
+              AND instr(lower(mailbox), 'deleted') = 0
+              AND instr(lower(mailbox), 'spam') = 0
+              AND instr(lower(mailbox), 'junk') = 0
+            ORDER BY date_ts DESC, uid DESC, rowid DESC
+            "#,
+        )?;
+        let rows = stmt.query_map(params![account_id], |row| {
+            Ok((
+                Self::summary_from_row(row)?,
+                row.get::<_, Option<String>>("message_id")?,
+            ))
+        })?;
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for row in rows {
+            let (summary, message_id) = row?;
+            let key = match message_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+            {
+                Some(id) => format!("id:{id}"),
+                None => format!(
+                    "tuple:{}\0{}\0{}",
+                    summary.from_email, summary.subject, summary.date
+                ),
+            };
+            if seen.insert(key) {
+                out.push(summary);
+                if out.len() >= limit as usize {
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// List the newest messages across the requested mailboxes.
+    pub fn list_folder_summaries(
+        &self,
+        account_id: &str,
+        mailboxes: &[String],
+        limit: u32,
+    ) -> Result<Vec<MessageSummary>> {
+        if mailboxes.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let placeholders = vec!["?"; mailboxes.len()].join(",");
+        let sql = format!(
+            r#"
+            SELECT uid, thread_id, mailbox, from_name, from_email, "to", subject, snippet, date,
+                   unread, flagged, has_attachment
+            FROM messages
+            WHERE account_id = ? AND mailbox IN ({placeholders})
+            ORDER BY date_ts DESC, uid DESC, rowid DESC
+            LIMIT ?
+            "#
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut values = Vec::with_capacity(mailboxes.len() + 2);
+        values.push(rusqlite::types::Value::from(account_id.to_string()));
+        values.extend(
+            mailboxes
+                .iter()
+                .map(|mailbox| rusqlite::types::Value::from(mailbox.clone())),
+        );
+        values.push(rusqlite::types::Value::from(limit as i64));
+        let rows = stmt.query_map(rusqlite::params_from_iter(values), |row| {
+            Self::summary_from_row(row)
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
         }
         Ok(out)
     }
@@ -425,7 +608,7 @@ impl Db {
             FROM messages m
             JOIN messages_fts ON messages_fts.rowid = m.rowid
             WHERE messages_fts MATCH ?1 AND m.account_id = ?2
-            ORDER BY m.date DESC, m.rowid DESC
+            ORDER BY m.date_ts DESC, m.uid DESC, m.rowid DESC
             LIMIT ?3
             "#,
         )?;
@@ -446,7 +629,7 @@ impl Db {
         query: &str,
         limit: u32,
     ) -> Result<Vec<MessageSummary>> {
-        let pat = format!("%{}%", query.replace('%', "\\%").replace('_', "\\_"));
+        let pat = Self::like_pattern(query);
         let mut stmt = self.conn.prepare(
             "SELECT uid, thread_id, mailbox, from_name, from_email, \"to\", subject, snippet, date,
                     unread, flagged, has_attachment
@@ -456,7 +639,7 @@ impl Db {
                     OR from_name LIKE ?2 ESCAPE '\\'
                     OR from_email LIKE ?2 ESCAPE '\\'
                     OR body_text LIKE ?2 ESCAPE '\\')
-             ORDER BY date DESC, rowid DESC
+             ORDER BY date_ts DESC, uid DESC, rowid DESC
              LIMIT ?3",
         )?;
         let rows = stmt.query_map(params![account_id, pat, limit as i64], |row| {
@@ -465,6 +648,54 @@ impl Db {
         let mut out = Vec::new();
         for m in rows {
             out.push(m?);
+        }
+        Ok(out)
+    }
+
+    /// Search only the requested mailboxes, newest first.
+    pub fn search_mailboxes(
+        &self,
+        account_id: &str,
+        mailboxes: &[String],
+        query: &str,
+        limit: u32,
+    ) -> Result<Vec<MessageSummary>> {
+        let query = query.trim();
+        if query.is_empty() || mailboxes.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let placeholders = vec!["?"; mailboxes.len()].join(",");
+        let sql = format!(
+            r#"
+            SELECT uid, thread_id, mailbox, from_name, from_email, "to", subject, snippet, date,
+                   unread, flagged, has_attachment
+            FROM messages
+            WHERE account_id = ? AND mailbox IN ({placeholders})
+              AND (subject LIKE ? ESCAPE '\' OR from_name LIKE ? ESCAPE '\'
+                   OR from_email LIKE ? ESCAPE '\' OR body_text LIKE ? ESCAPE '\')
+            ORDER BY date_ts DESC, uid DESC, rowid DESC
+            LIMIT ?
+            "#
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut values = Vec::with_capacity(mailboxes.len() + 6);
+        values.push(rusqlite::types::Value::from(account_id.to_string()));
+        values.extend(
+            mailboxes
+                .iter()
+                .map(|mailbox| rusqlite::types::Value::from(mailbox.clone())),
+        );
+        let pattern = Self::like_pattern(query);
+        for _ in 0..4 {
+            values.push(rusqlite::types::Value::from(pattern.clone()));
+        }
+        values.push(rusqlite::types::Value::from(limit as i64));
+        let rows = stmt.query_map(rusqlite::params_from_iter(values), |row| {
+            Self::summary_from_row(row)
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
         }
         Ok(out)
     }
@@ -516,6 +747,11 @@ impl Db {
 
     /// Insert or update a draft (keyed by its id).
     pub fn save_draft(&self, d: &Draft) -> Result<()> {
+        let id = if d.id.trim().is_empty() {
+            format!("d-{}", chrono::Utc::now().timestamp_millis())
+        } else {
+            d.id.clone()
+        };
         let references_json = serde_json::to_string(&d.references)?;
         self.conn.execute(
             r#"
@@ -534,7 +770,7 @@ impl Db {
                 is_reply        = excluded.is_reply
             "#,
             params![
-                d.id,
+                id.as_str(),
                 d.account_id,
                 d.to,
                 d.cc,
@@ -588,6 +824,41 @@ impl Db {
         self.conn
             .execute("DELETE FROM drafts WHERE id = ?1", params![id])?;
         Ok(())
+    }
+
+    /// Remove a cached message and its attachments.
+    pub fn delete_message(&self, account_id: &str, mailbox: &str, uid: u32) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM attachments
+             WHERE account_id = ?1 AND mailbox = ?2 AND uid = ?3",
+            params![account_id, mailbox, uid as i64],
+        )?;
+        self.conn.execute(
+            "DELETE FROM messages
+             WHERE account_id = ?1 AND mailbox = ?2 AND uid = ?3",
+            params![account_id, mailbox, uid as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn count_unread(&self, account_id: &str, mailbox: &str) -> Result<u32> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM messages
+             WHERE account_id = ?1 AND mailbox = ?2 AND unread = 1",
+            params![account_id, mailbox],
+            |row| row.get(0),
+        )?;
+        Ok(count as u32)
+    }
+
+    pub fn count_messages(&self, account_id: &str, mailbox: &str) -> Result<u32> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM messages
+             WHERE account_id = ?1 AND mailbox = ?2",
+            params![account_id, mailbox],
+            |row| row.get(0),
+        )?;
+        Ok(count as u32)
     }
 
     /// Drop all cached messages (and their attachments) for a mailbox.
@@ -685,6 +956,46 @@ mod tests {
     }
 
     #[test]
+    fn m2_full_message_fields_and_upsert_guards() {
+        let db = Db::in_memory().unwrap();
+        let mut message = message();
+        message.cc = "Carol <carol@example.test>".to_string();
+        message.in_reply_to = "<root@example.test>".to_string();
+        message.references = vec!["<root@example.test>".to_string()];
+        db.upsert_full_message("account", &message).unwrap();
+
+        let loaded = db.get_message("account", "INBOX", 7).unwrap().unwrap();
+        assert_eq!(loaded.cc, message.cc);
+        assert_eq!(loaded.in_reply_to, message.in_reply_to);
+        assert_eq!(loaded.references, message.references);
+        let expected_ts = crate::mail::mime::parse_mail_date_ts(&message.date).unwrap();
+        let actual_ts: i64 = db
+            .conn
+            .query_row(
+                "SELECT date_ts FROM messages WHERE account_id = 'account' AND uid = 7",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(actual_ts, expected_ts);
+
+        let mut summary = summary(&message);
+        summary.snippet = "replacement".to_string();
+        summary.has_attachment = false;
+        db.upsert_message("account", &summary, None, None).unwrap();
+        let (snippet, has_attachment): (String, i64) = db
+            .conn
+            .query_row(
+                "SELECT snippet, has_attachment FROM messages WHERE uid = 7",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(snippet, "Cached body");
+        assert_eq!(has_attachment, 1);
+    }
+
+    #[test]
     fn drafts_and_mailbox_cleanup_use_in_memory_sqlite() {
         let db = Db::in_memory().unwrap();
         let draft = crate::types::Draft {
@@ -703,6 +1014,89 @@ mod tests {
         db.upsert_full_message("account", &message()).unwrap();
         db.clear_mailbox("account", "INBOX").unwrap();
         assert!(db.get_message("account", "INBOX", 7).unwrap().is_none());
+    }
+
+    #[test]
+    fn m2_folder_queries_counts_and_draft_ids() {
+        let db = Db::in_memory().unwrap();
+        let mut inbox = summary(&message());
+        inbox.uid = 1;
+        inbox.mailbox = "INBOX".to_string();
+        inbox.subject = "needle".to_string();
+        inbox.unread = true;
+        let mut archive = inbox.clone();
+        archive.uid = 2;
+        archive.mailbox = "Archive".to_string();
+        archive.date = "Mon, 28 Dec 2026 07:00:00 +0000".to_string();
+        archive.subject = "other".to_string();
+        archive.unread = false;
+        db.upsert_message("account", &inbox, None, None).unwrap();
+        db.upsert_message("account", &archive, None, None).unwrap();
+
+        let folders = vec!["INBOX".to_string(), "Archive".to_string()];
+        let listed = db.list_folder_summaries("account", &folders, 10).unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].mailbox, "Archive");
+        let found = db
+            .search_mailboxes("account", &folders, "needle", 10)
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].uid, 1);
+        assert_eq!(db.count_unread("account", "INBOX").unwrap(), 1);
+        assert_eq!(db.count_messages("account", "INBOX").unwrap(), 1);
+        db.delete_message("account", "INBOX", 1).unwrap();
+        assert!(db.get_message("account", "INBOX", 1).unwrap().is_none());
+
+        let draft = crate::types::Draft {
+            account_id: "account".to_string(),
+            ..Default::default()
+        };
+        db.save_draft(&draft).unwrap();
+        let drafts = db.list_drafts("account").unwrap();
+        assert_eq!(drafts.len(), 1);
+        assert!(drafts[0].id.starts_with("d-"));
+    }
+
+    #[test]
+    fn m2_legacy_messages_schema_is_upgraded() {
+        let path =
+            std::env::temp_dir().join(format!("chibi-mail-m2-legacy-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE messages (
+                    account_id TEXT NOT NULL, mailbox TEXT NOT NULL, uid INTEGER NOT NULL,
+                    thread_id TEXT NOT NULL DEFAULT '', from_name TEXT NOT NULL DEFAULT '',
+                    from_email TEXT NOT NULL DEFAULT '', "to" TEXT NOT NULL DEFAULT '',
+                    subject TEXT NOT NULL DEFAULT '', snippet TEXT NOT NULL DEFAULT '',
+                    date TEXT NOT NULL DEFAULT '', unread INTEGER NOT NULL DEFAULT 0,
+                    flagged INTEGER NOT NULL DEFAULT 0, has_attachment INTEGER NOT NULL DEFAULT 0,
+                    body_text TEXT, body_html TEXT, message_id TEXT,
+                    PRIMARY KEY(account_id, mailbox, uid)
+                );
+                INSERT INTO messages (account_id, mailbox, uid, subject, date)
+                VALUES ('account', 'INBOX', 7, 'legacy', 'Sun, 27 Dec 2026 07:00:00 +0000');
+                "#,
+            )
+            .unwrap();
+        }
+        {
+            let db = Db::open(&path).unwrap();
+            let date_ts: i64 = db
+                .conn
+                .query_row("SELECT date_ts FROM messages WHERE uid = 7", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(
+                date_ts,
+                crate::mail::mime::parse_mail_date_ts("Sun, 27 Dec 2026 07:00:00 +0000").unwrap()
+            );
+            assert!(db.get_message("account", "INBOX", 7).unwrap().is_some());
+        }
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

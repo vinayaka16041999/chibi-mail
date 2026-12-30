@@ -75,6 +75,9 @@ pub fn avatar_color(name: &str) -> Color32 {
 }
 
 pub fn date_label(date: DateTime<Utc>) -> String {
+    if date.timestamp() <= 0 {
+        return "—".to_string();
+    }
     let now = Utc::now();
     let delta = now.signed_duration_since(date);
     if delta.num_minutes() < 1 && delta.num_seconds() >= 0 {
@@ -93,6 +96,9 @@ pub fn date_label(date: DateTime<Utc>) -> String {
 }
 
 pub fn full_date(date: DateTime<Utc>) -> String {
+    if date.timestamp() <= 0 {
+        return "—".to_string();
+    }
     date.format("%a, %b %d · %H:%M UTC").to_string()
 }
 

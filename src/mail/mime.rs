@@ -24,13 +24,94 @@ pub struct ParsedMail {
     pub has_attachment: bool,
 }
 
-fn attachment_bytes(body: &mail_parser::PartType<'_>) -> Vec<u8> {
+pub fn attachment_bytes(body: &mail_parser::PartType<'_>) -> Vec<u8> {
     match body {
+        mail_parser::PartType::Text(text) => text.as_bytes().to_vec(),
+        mail_parser::PartType::Html(html) => html.as_bytes().to_vec(),
         mail_parser::PartType::Binary(bytes) | mail_parser::PartType::InlineBinary(bytes) => {
             bytes.to_vec()
         }
         _ => Vec::new(),
     }
+}
+
+/// Parse the date formats emitted by common mail servers into Unix seconds.
+/// Invalid and missing dates return `None`; this function never substitutes the
+/// current time.
+pub fn parse_mail_date_ts(value: &str) -> Option<i64> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+
+    if let Ok(date) = chrono::DateTime::parse_from_rfc2822(value) {
+        return Some(date.timestamp());
+    }
+    if let Ok(date) = chrono::DateTime::parse_from_rfc3339(value) {
+        return Some(date.timestamp());
+    }
+
+    for format in [
+        "%a, %d %b %Y %H:%M:%S %z",
+        "%d %b %Y %H:%M:%S %z",
+        "%Y-%m-%d %H:%M:%S %z",
+        "%Y-%m-%dT%H:%M:%S%.f%:z",
+        "%Y-%m-%d %H:%M:%S%.f%:z",
+    ] {
+        if let Ok(date) = chrono::DateTime::parse_from_str(value, format) {
+            return Some(date.timestamp());
+        }
+    }
+
+    if let Some(date) = mail_parser::DateTime::parse_rfc822(value) {
+        if date.is_valid() {
+            return Some(date.to_timestamp());
+        }
+    }
+    if let Some(date) = mail_parser::DateTime::parse_rfc3339(value) {
+        if date.is_valid() {
+            return Some(date.to_timestamp());
+        }
+    }
+
+    for format in [
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%d %H:%M:%S",
+    ] {
+        if let Ok(date) = chrono::NaiveDateTime::parse_from_str(value, format) {
+            return Some(date.and_utc().timestamp());
+        }
+    }
+    None
+}
+
+/// Build a bounded, whitespace-normalized preview from a parsed message body.
+pub fn snippet(body_text: &str, body_html: &str) -> String {
+    snippet_with_limit(body_text, body_html, 240)
+}
+
+pub fn snippet_with_limit(body_text: &str, body_html: &str, limit: usize) -> String {
+    let source = if body_text.trim().is_empty() {
+        html_to_text(body_html)
+    } else {
+        body_text.to_string()
+    };
+    let normalized = source.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.chars().count() <= limit {
+        return normalized;
+    }
+    let mut preview = normalized
+        .chars()
+        .take(limit.saturating_sub(1))
+        .collect::<String>();
+    preview.push('…');
+    preview
+}
+
+pub fn parsed_snippet(parsed: &ParsedMail) -> String {
+    snippet(&parsed.body_text, &parsed.body_html)
 }
 
 /// Parse a raw message (as fetched from IMAP) into structured fields.
@@ -195,10 +276,10 @@ fn handle_tag(out: &mut String, tag: &str, in_skip: &mut bool) {
         "p" | "div" | "li" | "ul" | "ol" | "dl" | "dt" | "dd" | "table" | "thead" | "tbody"
         | "tr" | "td" | "th" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "blockquote" | "pre"
         | "section" | "article" | "header" | "footer" | "nav" | "aside" | "main" | "form"
-        | "fieldset" => {
-            if is_end {
-                out.push('\n');
-            }
+        | "fieldset"
+            if is_end =>
+        {
+            out.push('\n')
         }
         _ => {}
     }
@@ -210,7 +291,7 @@ fn handle_tag(out: &mut String, tag: &str, in_skip: &mut bool) {
 fn read_entity(chars: &mut std::iter::Peekable<std::str::Chars>) -> String {
     let mut buf = String::from("&");
     let mut terminated = false;
-    while let Some(ec) = chars.next() {
+    for ec in chars.by_ref() {
         buf.push(ec);
         if ec == ';' {
             terminated = true;

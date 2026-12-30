@@ -1,4 +1,8 @@
+use std::cmp::Reverse;
+
 use chrono::{DateTime, Duration, Utc};
+
+use crate::types::Attachment;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Folder {
@@ -58,11 +62,17 @@ pub struct Message {
     pub received_at: DateTime<Utc>,
     pub unread: bool,
     pub starred: bool,
-    pub attachment: Option<String>,
+    pub attachments: Vec<Attachment>,
+    pub has_attachment: bool,
+    pub cc: String,
+    pub body_html: String,
+    pub message_id: String,
+    pub in_reply_to: String,
+    pub references: Vec<String>,
 }
 
 impl Message {
-    fn synthetic(
+    pub fn synthetic(
         id: &str,
         location: Location,
         from_name: &str,
@@ -83,16 +93,28 @@ impl Message {
             received_at: Utc::now() - Duration::minutes(minutes_ago),
             unread: true,
             starred: false,
-            attachment: None,
+            attachments: Vec::new(),
+            has_attachment: false,
+            cc: String::new(),
+            body_html: String::new(),
+            message_id: String::new(),
+            in_reply_to: String::new(),
+            references: Vec::new(),
         }
     }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Draft {
+    pub draft_id: Option<String>,
     pub to: String,
+    pub cc: String,
+    pub bcc: String,
     pub subject: String,
     pub body: String,
+    pub in_reply_to: String,
+    pub references: Vec<String>,
+    pub is_reply: bool,
 }
 
 impl Draft {
@@ -101,21 +123,26 @@ impl Draft {
             to: to.to_string(),
             subject: subject.to_string(),
             body: body.to_string(),
+            ..Default::default()
         }
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        let valid_recipient = self
-            .to
-            .split(|c| c == ',' || c == ';')
-            .map(str::trim)
-            .filter(|part| !part.is_empty())
-            .all(|part| {
-                let mut pieces = part.split('@');
-                matches!((pieces.next(), pieces.next(), pieces.next()), (Some(local), Some(domain), None) if !local.is_empty() && domain.contains('.') && !domain.starts_with('.') && !domain.ends_with('.'))
-            });
-        if !valid_recipient || self.to.trim().is_empty() {
+        if self.to.trim().is_empty() {
             return Err("Enter a valid recipient".to_string());
+        }
+        crate::mail::smtp::validate_recipient_list(&self.to)
+            .map_err(|error| format!("Enter a valid recipient: {error}"))?;
+        let recipients = crate::mail::smtp::parse_address_list(&self.to)
+            .map_err(|error| format!("Enter a valid recipient: {error}"))?;
+        if recipients.is_empty() {
+            return Err("Enter a valid recipient".to_string());
+        }
+        for (label, value) in [("cc", &self.cc), ("bcc", &self.bcc)] {
+            if !value.trim().is_empty() {
+                crate::mail::smtp::validate_recipient_list(value)
+                    .map_err(|error| format!("Enter a valid {label}: {error}"))?;
+            }
         }
         if self.subject.trim().is_empty() {
             return Err("Add a subject".to_string());
@@ -132,6 +159,7 @@ pub struct Workspace {
     pub folder: Folder,
     pub selected_id: Option<String>,
     pub search: String,
+    pub live_search_active: bool,
     next_id: u64,
 }
 
@@ -152,6 +180,7 @@ impl Workspace {
             folder: Folder::Inbox,
             selected_id: None,
             search: String::new(),
+            live_search_active: false,
             next_id: 1,
         }
     }
@@ -160,37 +189,41 @@ impl Workspace {
         self.folder = folder;
         self.selected_id = None;
         self.search.clear();
+        self.live_search_active = false;
     }
 
     pub fn visible_messages(&self) -> Vec<&Message> {
         let query = self.search.trim().to_lowercase();
-        let mut messages = self
-            .messages
-            .iter()
-            .filter(|message| match self.folder {
-                Folder::Inbox => message.location == Location::Inbox,
-                Folder::Starred => message.starred && message.location != Location::Trash,
-                Folder::Sent => message.location == Location::Sent,
-                Folder::Drafts => message.location == Location::Drafts,
-                Folder::Archive => message.location == Location::Archive,
-                Folder::Trash => message.location == Location::Trash,
-                Folder::Other => message.location == Location::Other,
-            })
-            .filter(|message| {
-                query.is_empty()
-                    || [
-                        &message.from_name,
-                        &message.from_email,
-                        &message.to,
-                        &message.subject,
-                        &message.preview,
-                        &message.body,
-                    ]
-                    .iter()
-                    .any(|value| value.to_lowercase().contains(&query))
-            })
-            .collect::<Vec<_>>();
-        messages.sort_by(|a, b| b.received_at.cmp(&a.received_at));
+        let mut messages = if self.live_search_active {
+            self.messages.iter().collect::<Vec<_>>()
+        } else {
+            self.messages
+                .iter()
+                .filter(|message| match self.folder {
+                    Folder::Inbox => message.location == Location::Inbox,
+                    Folder::Starred => message.starred && message.location != Location::Trash,
+                    Folder::Sent => message.location == Location::Sent,
+                    Folder::Drafts => message.location == Location::Drafts,
+                    Folder::Archive => message.location == Location::Archive,
+                    Folder::Trash => message.location == Location::Trash,
+                    Folder::Other => message.location == Location::Other,
+                })
+                .filter(|message| {
+                    query.is_empty()
+                        || [
+                            &message.from_name,
+                            &message.from_email,
+                            &message.to,
+                            &message.subject,
+                            &message.preview,
+                            &message.body,
+                        ]
+                        .iter()
+                        .any(|value| value.to_lowercase().contains(&query))
+                })
+                .collect::<Vec<_>>()
+        };
+        messages.sort_by_key(|message| Reverse(message.received_at));
         messages
     }
 
@@ -264,54 +297,90 @@ impl Workspace {
     }
 
     pub fn save_draft(&mut self, draft: Draft) -> Result<String, String> {
+        if let Some(draft_id) = draft.draft_id.as_deref() {
+            if let Some(message) = self.messages.iter_mut().find(|message| {
+                message.location == Location::Drafts && same_draft_id(&message.id, draft_id)
+            }) {
+                let id = message.id.clone();
+                *message = message_from_draft(&id, Location::Drafts, &draft);
+                return Ok(id);
+            }
+        }
+
         let id = self.next_local_id();
-        let body = draft.body.clone();
-        self.messages.push(Message {
-            id: id.clone(),
-            location: Location::Drafts,
-            from_name: "Alex Morgan".to_string(),
-            from_email: "alex@example.test".to_string(),
-            to: draft.to,
-            subject: if draft.subject.trim().is_empty() {
-                "(no subject)".to_string()
-            } else {
-                draft.subject
-            },
-            preview: body.lines().next().unwrap_or(&body).to_string(),
-            body,
-            received_at: Utc::now(),
-            unread: false,
-            starred: false,
-            attachment: None,
-        });
+        let message = message_from_draft(&id, Location::Drafts, &draft);
+        self.messages.push(message);
         Ok(id)
+    }
+
+    pub fn delete_draft(&mut self, id: &str) {
+        let clear_selection = self.selected_id.as_deref().is_some_and(|selected| {
+            selected == id
+                || self.messages.iter().any(|message| {
+                    message.location == Location::Drafts
+                        && message.id == selected
+                        && same_draft_id(&message.id, id)
+                })
+        });
+        self.messages.retain(|message| {
+            !(message.location == Location::Drafts && same_draft_id(&message.id, id))
+        });
+        if clear_selection {
+            self.selected_id = None;
+        }
     }
 
     pub fn send_local(&mut self, draft: Draft) -> Result<String, String> {
         draft.validate()?;
         let id = self.next_local_id();
-        let body = draft.body.clone();
-        self.messages.push(Message {
-            id: id.clone(),
-            location: Location::Sent,
-            from_name: "Alex Morgan".to_string(),
-            from_email: "alex@example.test".to_string(),
-            to: draft.to,
-            subject: draft.subject,
-            preview: body.lines().next().unwrap_or(&body).to_string(),
-            body,
-            received_at: Utc::now(),
-            unread: false,
-            starred: false,
-            attachment: None,
-        });
+        let message = message_from_draft(&id, Location::Sent, &draft);
+        self.messages.push(message);
         Ok(id)
     }
 
     fn next_local_id(&mut self) -> String {
-        let id = format!("local-{}", self.next_id);
-        self.next_id += 1;
-        id
+        loop {
+            let id = format!("local-{}", self.next_id);
+            self.next_id += 1;
+            if !self.messages.iter().any(|message| message.id == id) {
+                return id;
+            }
+        }
+    }
+}
+
+fn same_draft_id(message_id: &str, requested: &str) -> bool {
+    message_id == requested
+        || message_id.strip_prefix("draft:") == Some(requested)
+        || requested.strip_prefix("draft:") == Some(message_id)
+}
+
+fn message_from_draft(id: &str, location: Location, draft: &Draft) -> Message {
+    let body = draft.body.clone();
+    let subject = if draft.subject.trim().is_empty() {
+        "(no subject)".to_string()
+    } else {
+        draft.subject.clone()
+    };
+    Message {
+        id: id.to_string(),
+        location,
+        from_name: "Alex Morgan".to_string(),
+        from_email: "alex@example.test".to_string(),
+        to: draft.to.clone(),
+        subject: subject.clone(),
+        preview: body.lines().next().unwrap_or(&subject).to_string(),
+        body,
+        received_at: Utc::now(),
+        unread: false,
+        starred: false,
+        attachments: Vec::new(),
+        has_attachment: false,
+        cc: draft.cc.clone(),
+        body_html: String::new(),
+        message_id: String::new(),
+        in_reply_to: draft.in_reply_to.clone(),
+        references: draft.references.clone(),
     }
 }
 
@@ -326,7 +395,14 @@ fn demo_messages() -> Vec<Message> {
         12,
     );
     maya.starred = true;
-    maya.attachment = Some("Weekend-itinerary.pdf".to_string());
+    maya.has_attachment = true;
+    maya.attachments = vec![Attachment {
+        part_id: "0".to_string(),
+        filename: "Weekend-itinerary.pdf".to_string(),
+        mime: "application/pdf".to_string(),
+        size: 15,
+        data: Some(b"%PDF-1.4\n%%EOF\n".to_vec()),
+    }];
 
     let mut linear = Message::synthetic(
         "linear-update",
@@ -441,7 +517,13 @@ mod tests {
             received_at: Utc.timestamp_opt(1_700_000_000, 0).unwrap(),
             unread: true,
             starred: false,
-            attachment: None,
+            attachments: Vec::new(),
+            has_attachment: false,
+            cc: String::new(),
+            body_html: String::new(),
+            message_id: String::new(),
+            in_reply_to: String::new(),
+            references: Vec::new(),
         }
     }
 
@@ -539,5 +621,33 @@ mod tests {
             );
             assert!(message.to.ends_with(".test") || message.to.ends_with(".example"));
         }
+    }
+
+    #[test]
+    fn live_search_bypasses_folder_and_text_filtering() {
+        let mut ws = workspace();
+        ws.set_folder(Folder::Inbox);
+        ws.search = "no match".to_string();
+        ws.live_search_active = true;
+        assert_eq!(ws.visible_messages().len(), ws.messages.len());
+        ws.set_folder(Folder::Sent);
+        assert!(!ws.live_search_active);
+    }
+
+    #[test]
+    fn saving_a_draft_updates_the_same_message() {
+        let mut ws = workspace();
+        let mut draft = Draft::new("person@example.test", "First", "Body");
+        draft.draft_id = Some("four".to_string());
+        let id = ws.save_draft(draft.clone()).unwrap();
+        assert_eq!(id, "four");
+        let mut updated = draft;
+        updated.subject = "Updated".to_string();
+        ws.save_draft(updated).unwrap();
+        assert_eq!(ws.count(Folder::Drafts), 1);
+        assert!(ws
+            .messages
+            .iter()
+            .any(|message| message.subject == "Updated"));
     }
 }

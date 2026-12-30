@@ -1,5 +1,24 @@
 use serde::{Deserialize, Serialize};
 
+/// Return true for an unset or built-in placeholder OAuth client ID.
+pub fn is_placeholder_client_id(id: &str) -> bool {
+    let id = id.trim().to_ascii_lowercase();
+    id.is_empty()
+        || id.starts_with("000000000000-placeholdergmail")
+        || id.starts_with("000000000000-placeholdermicrosoft")
+        || id.contains("placeholder")
+}
+
+/// OAuth state kept alongside an account without changing the legacy
+/// `Account` struct literal contract used by later milestones.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountAuthMetadata {
+    #[serde(default)]
+    pub granted_scopes: Vec<String>,
+    #[serde(default)]
+    pub needs_reconnect: bool,
+}
+
 /// A mail provider we know how to configure out of the box.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -249,6 +268,8 @@ pub struct Settings {
     /// Client secret required by the token endpoint for this client.
     #[serde(default)]
     pub oauth_client_secret: Option<String>,
+    #[serde(flatten)]
+    pub extra: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 impl Default for Settings {
@@ -260,6 +281,7 @@ impl Default for Settings {
             density_compact: false,
             oauth_client_id: None,
             oauth_client_secret: None,
+            extra: std::collections::BTreeMap::new(),
         }
     }
 }

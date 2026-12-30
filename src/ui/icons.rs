@@ -13,6 +13,7 @@ pub enum Icon {
     Settings,
     Sun,
     Moon,
+    Refresh,
 }
 
 pub fn draw(p: &Painter, rect: Rect, icon: Icon, color: Color32, width: f32) {
@@ -150,6 +151,15 @@ pub fn draw(p: &Painter, rect: Rect, icon: Icon, color: Color32, width: f32) {
                 inner.push(pt(14.5 + a.cos() * 7.0, 12.0 + a.sin() * 7.0));
             }
             line(p, &inner);
+        }
+        Icon::Refresh => {
+            let mut arc = Vec::new();
+            for i in 0..=28 {
+                let angle = (-50.0 + i as f32 * 280.0 / 28.0).to_radians();
+                arc.push(pt(12.0 + angle.cos() * 8.0, 12.0 + angle.sin() * 8.0));
+            }
+            line(p, &arc);
+            line(p, &[pt(17.0, 3.0), pt(21.0, 8.0), pt(15.0, 9.0)]);
         }
     }
 }

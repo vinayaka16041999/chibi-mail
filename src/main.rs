@@ -1,16 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod app;
-mod config;
-mod error;
-mod mail;
-mod mail_backend;
-mod state;
-mod types;
-mod ui;
-mod workspace;
+use std::path::{Path, PathBuf};
 
-use std::path::PathBuf;
+use chibi_mail::app;
 
 enum LaunchMode {
     Demo,
@@ -113,6 +105,50 @@ fn print_help() {
     println!("Chibi Mail\n\nUsage:\n  chibi-mail [--demo]\n  chibi-mail [--live] [--config-dir <dir> --db-dir <dir>]\n  chibi-mail [--live] [--config-dir <dir> --db-path <file>]\n\nWith no flags, Chibi Mail opens the saved profile in the platform project data directory.\n--demo uses synthetic in-memory mail. --live selects live mail; path overrides require --live.\nSet CHIBI_MAIL_OFFLINE=1 for network-free access to an isolated live profile.");
 }
 
+fn is_default_profile(config_path: &Path) -> bool {
+    default_profile_paths()
+        .map(|(default_config, _)| default_config == config_path)
+        .unwrap_or(false)
+}
+
+fn demo_persistence_path() -> PathBuf {
+    std::env::temp_dir().join(format!("chibi-mail-demo-{}.ron", std::process::id()))
+}
+
+fn native_options(mode: &LaunchMode) -> eframe::NativeOptions {
+    let mut options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Chibi Mail")
+            .with_inner_size([1440.0, 960.0])
+            .with_min_inner_size([720.0, 540.0])
+            .with_resizable(true),
+        ..Default::default()
+    };
+
+    match mode {
+        LaunchMode::Demo => {
+            // eframe initializes storage even when window persistence is off.
+            // Keep that storage in a temporary file so demo mode cannot touch
+            // the saved Chibi Mail profile.
+            options.persist_window = false;
+            options.persistence_path = Some(demo_persistence_path());
+        }
+        LaunchMode::Live { config_path, .. } if !is_default_profile(config_path) => {
+            let config_dir = config_path.parent().unwrap_or_else(|| Path::new("."));
+            options.persistence_path = Some(config_dir.join("app.ron"));
+        }
+        LaunchMode::Live { .. } => {
+            // None preserves eframe's normal Chibi Mail profile and app.ron.
+            options.persistence_path = None;
+        }
+    }
+    options
+}
+
+fn clear_demo_persistence() {
+    let _ = std::fs::remove_file(demo_persistence_path());
+}
+
 fn main() -> eframe::Result<()> {
     let mode = match parse_args(std::env::args().skip(1)) {
         Ok(mode) => mode,
@@ -128,18 +164,14 @@ fn main() -> eframe::Result<()> {
         }
     };
 
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Chibi — mail workspace")
-            .with_inner_size([1440.0, 960.0])
-            .with_min_inner_size([1024.0, 700.0])
-            .with_resizable(true),
-        ..Default::default()
-    };
-
-    match mode {
+    let is_demo = matches!(&mode, LaunchMode::Demo);
+    if is_demo {
+        clear_demo_persistence();
+    }
+    let options = native_options(&mode);
+    let result = match mode {
         LaunchMode::Demo => eframe::run_native(
-            "Chibi — mail workspace",
+            "Chibi Mail",
             options,
             Box::new(|cc| Ok(Box::new(app::ChibiApp::new(cc)))),
         ),
@@ -147,7 +179,7 @@ fn main() -> eframe::Result<()> {
             config_path,
             db_path,
         } => eframe::run_native(
-            "Chibi — live mail workspace",
+            "Chibi Mail",
             options,
             Box::new(move |cc| {
                 Ok(Box::new(app::ChibiApp::new_live(
@@ -157,12 +189,16 @@ fn main() -> eframe::Result<()> {
                 )))
             }),
         ),
+    };
+    if is_demo {
+        clear_demo_persistence();
     }
+    result
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{default_profile_paths, parse_args, LaunchMode};
+    use super::{default_profile_paths, native_options, parse_args, LaunchMode};
 
     #[test]
     fn demo_mode_is_explicit() {
@@ -240,5 +276,42 @@ mod tests {
                 .map(str::to_string),
         );
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn demo_disables_window_persistence_and_uses_temporary_storage() {
+        let options = native_options(&LaunchMode::Demo);
+        assert!(!options.persist_window);
+        let persistence = options.persistence_path.unwrap();
+        let (default_config, _) = default_profile_paths().unwrap();
+        let default_storage = default_config.parent().unwrap().join("app.ron");
+        assert_ne!(persistence, default_storage);
+        assert!(persistence.starts_with(std::env::temp_dir()));
+    }
+
+    #[test]
+    fn isolated_live_mode_uses_app_ron_inside_config_dir() {
+        let mode = LaunchMode::Live {
+            config_path: "/tmp/chibi-isolated/config.json".into(),
+            db_path: "/tmp/chibi-isolated/mail.db".into(),
+        };
+        let options = native_options(&mode);
+        assert_eq!(
+            options.persistence_path.as_deref(),
+            Some(std::path::Path::new("/tmp/chibi-isolated/app.ron"))
+        );
+        assert!(options.persist_window);
+    }
+
+    #[test]
+    fn default_live_mode_keeps_the_chibi_mail_app_id_storage() {
+        let (config_path, db_path) = default_profile_paths().unwrap();
+        let mode = LaunchMode::Live {
+            config_path,
+            db_path,
+        };
+        let options = native_options(&mode);
+        assert!(options.persistence_path.is_none());
+        assert!(options.persist_window);
     }
 }

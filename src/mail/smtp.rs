@@ -45,10 +45,19 @@ pub async fn send(state: Arc<AppState>, draft: Draft) -> Result<()> {
     let message = build_message(&account, &draft, body)?;
     let transporter = build_transporter(&account, cred)?;
 
-    transporter
-        .send(message)
-        .await
-        .map_err(|e| MailError::Smtp(e.to_string()))?;
+    if let Err(error) = transporter.send(message.clone()).await {
+        let can_retry = matches!(account.auth, AuthKind::OAuth2) && is_authentication_error(&error);
+        if !can_retry {
+            return Err(MailError::Smtp(error.to_string()));
+        }
+        let refreshed = auth::force_refresh_and_get_token(&state, &account).await?;
+        let retry = build_transporter(&account, refreshed)?;
+        retry
+            .send(message)
+            .await
+            .map_err(|e| MailError::Smtp(e.to_string()))?;
+        return Ok(());
+    }
 
     Ok(())
 }
@@ -67,9 +76,9 @@ fn build_message(account: &Account, draft: &Draft, body: String) -> Result<Messa
     };
     let from = Mailbox::new(from_name, from_address);
 
-    let to_addrs = parse_address_list(&draft.to);
-    let cc_addrs = parse_address_list(&draft.cc);
-    let bcc_addrs = parse_address_list(&draft.bcc);
+    let to_addrs = parse_address_list(&draft.to)?;
+    let cc_addrs = parse_address_list(&draft.cc)?;
+    let bcc_addrs = parse_address_list(&draft.bcc)?;
 
     if to_addrs.is_empty() && cc_addrs.is_empty() && bcc_addrs.is_empty() {
         return Err(MailError::Smtp("no valid recipients".into()));
@@ -97,13 +106,13 @@ fn build_message(account: &Account, draft: &Draft, body: String) -> Result<Messa
     }
 
     for addr in to_addrs {
-        builder = builder.to(Mailbox::from(addr));
+        builder = builder.to(addr);
     }
     for addr in cc_addrs {
-        builder = builder.cc(Mailbox::from(addr));
+        builder = builder.cc(addr);
     }
     for addr in bcc_addrs {
-        builder = builder.bcc(Mailbox::from(addr));
+        builder = builder.bcc(addr);
     }
 
     builder
@@ -146,27 +155,64 @@ fn build_transporter(
     Ok(builder.build::<Tokio1Executor>())
 }
 
-/// Split a comma/semicolon-separated address string into validated `lettre`
-/// addresses. Tolerates "Name <email>" entries by extracting the bracketed
-/// address; unparseable tokens are skipped.
-fn parse_address_list(s: &str) -> Vec<lettre::Address> {
-    s.split(|c| c == ',' || c == ';')
-        .filter_map(|token| {
-            let token = token.trim();
-            if token.is_empty() {
-                return None;
+/// Parse a comma/semicolon-separated list without silently dropping bad input.
+pub fn parse_address_list(s: &str) -> Result<Vec<Mailbox>> {
+    let mut mailboxes = Vec::new();
+    for token in split_address_list(s) {
+        let token = token.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let mailbox = token
+            .parse::<Mailbox>()
+            .map_err(|error| MailError::Smtp(format!("invalid recipient '{token}': {error}")))?;
+        mailboxes.push(mailbox);
+    }
+    Ok(mailboxes)
+}
+
+/// Validate recipients for compose/workspace forms without requiring a recipient.
+pub fn validate_recipient_list(s: &str) -> Result<()> {
+    parse_address_list(s).map(|_| ())
+}
+
+fn split_address_list(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut quoted = false;
+    let mut escaped = false;
+    let mut angle_depth = 0usize;
+    for (index, ch) in s.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            '<' if !quoted => angle_depth += 1,
+            '>' if !quoted => angle_depth = angle_depth.saturating_sub(1),
+            ',' | ';' if !quoted && angle_depth == 0 => {
+                parts.push(&s[start..index]);
+                start = index + ch.len_utf8();
             }
-            let candidate = if let Some(start) = token.find('<') {
-                match token.find('>') {
-                    Some(end) if end > start => &token[start + 1..end],
-                    _ => token,
-                }
-            } else {
-                token
-            };
-            candidate.trim().parse::<lettre::Address>().ok()
-        })
-        .collect()
+            _ => {}
+        }
+    }
+    parts.push(&s[start..]);
+    parts
+}
+
+fn is_authentication_error(error: &lettre::transport::smtp::Error) -> bool {
+    let status = error.status().map(u16::from).unwrap_or(0);
+    if matches!(status, 454 | 530 | 535 | 538) {
+        return true;
+    }
+    let message = error.to_string().to_ascii_lowercase();
+    message.contains("authentication")
+        || message.contains("auth failed")
+        || message.contains("invalid credential")
+        || message.contains("xoauth")
 }
 
 /// Ensure a message-id is wrapped in angle brackets, as the In-Reply-To and
@@ -185,7 +231,7 @@ fn normalize_msg_id(id: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::build_message;
+    use super::{build_message, parse_address_list, validate_recipient_list};
     use crate::types::{Account, AuthKind, Draft, Provider};
 
     #[test]
@@ -221,11 +267,22 @@ mod tests {
         let message = build_message(&account, &draft, draft.body.clone()).unwrap();
         let raw = String::from_utf8(message.formatted()).unwrap();
         assert!(raw.contains("From: Alice <alice@example.test>"));
-        assert!(raw.contains("To: bob@example.test"), "{raw}");
+        assert!(raw.contains("To: Bob <bob@example.test>"), "{raw}");
         assert!(raw.contains("Cc: carol@example.test"));
         assert!(raw.contains("Subject: SMTP flow"));
         assert!(raw.contains("In-Reply-To: <original@example.test>"));
         assert!(raw.contains("References: <root@example.test>"));
         assert!(raw.contains("Hello from a local test"));
+    }
+
+    #[test]
+    fn recipient_parser_preserves_names_and_rejects_malformed_tokens() {
+        let parsed =
+            parse_address_list("\"Bob, Jr\" <bob@example.test>; carol@example.test").unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].name.as_deref(), Some("Bob, Jr"));
+        assert!(parse_address_list("bob@example.test, not-an-email").is_err());
+        assert!(validate_recipient_list("not-an-email").is_err());
+        assert!(validate_recipient_list("").is_ok());
     }
 }

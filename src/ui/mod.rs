@@ -1,4 +1,5 @@
 pub mod compose;
+pub mod html_render;
 pub mod icons;
 pub mod logo;
 pub mod message_list;

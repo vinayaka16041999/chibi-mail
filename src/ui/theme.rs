@@ -54,14 +54,14 @@ impl Palette {
                 sidebar_muted: Color32::from_rgb(0xa9, 0xb4, 0xc5),
                 text: Color32::from_rgb(0x20, 0x24, 0x2d),
                 muted: Color32::from_rgb(0x5f, 0x67, 0x72),
-                faint: Color32::from_rgb(0x68, 0x70, 0x80),
+                faint: Color32::from_rgb(0x5f, 0x68, 0x77),
                 border: Color32::from_rgb(0xdf, 0xe4, 0xe9),
-                accent: Color32::from_rgb(0xc2, 0x55, 0x40),
-                accent_strong: Color32::from_rgb(0xa9, 0x3e, 0x2e),
+                accent: Color32::from_rgb(0xa9, 0x3e, 0x2e),
+                accent_strong: Color32::from_rgb(0x8f, 0x32, 0x26),
                 accent_soft: Color32::from_rgb(0xfc, 0xe9, 0xe2),
                 on_accent: Color32::from_rgb(0xff, 0xff, 0xff),
-                star: Color32::from_rgb(0xb8, 0x7a, 0x18),
-                success: Color32::from_rgb(0x2e, 0x7d, 0x65),
+                star: Color32::from_rgb(0x8f, 0x5f, 0x00),
+                success: Color32::from_rgb(0x27, 0x6b, 0x55),
                 danger: Color32::from_rgb(0xb4, 0x3c, 0x3c),
             },
             Theme::Dark => Self {
@@ -74,7 +74,7 @@ impl Palette {
                 sidebar_muted: Color32::from_rgb(0x9a, 0xa4, 0xb5),
                 text: Color32::from_rgb(0xed, 0xf0, 0xf5),
                 muted: Color32::from_rgb(0x9a, 0xa4, 0xb5),
-                faint: Color32::from_rgb(0x72, 0x7f, 0x91),
+                faint: Color32::from_rgb(0x8a, 0x96, 0xa8),
                 border: Color32::from_rgb(0x30, 0x3a, 0x49),
                 accent: Color32::from_rgb(0xf2, 0x8c, 0x6b),
                 accent_strong: Color32::from_rgb(0xff, 0xad, 0x94),
@@ -99,7 +99,7 @@ pub fn apply(ctx: &Context, theme: Theme) {
     visuals.panel_fill = palette.bg;
     visuals.window_fill = palette.panel;
     visuals.faint_bg_color = palette.panel_alt;
-    visuals.extreme_bg_color = palette.panel;
+    visuals.extreme_bg_color = if dark { palette.bg } else { palette.panel_alt };
     visuals.hyperlink_color = palette.accent;
     visuals.selection.bg_fill = palette.accent_soft;
     visuals.selection.stroke = Stroke::new(1.0_f32, palette.accent);
@@ -111,9 +111,14 @@ pub fn apply(ctx: &Context, theme: Theme) {
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, palette.border);
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, palette.muted);
     visuals.widgets.noninteractive.rounding = egui::Rounding::same(8.0);
+    visuals.widgets.inactive.bg_fill = palette.panel;
+    visuals.widgets.inactive.weak_bg_fill = palette.panel_alt;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, palette.border);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, palette.text);
+    visuals.widgets.inactive.rounding = egui::Rounding::same(8.0);
     visuals.widgets.hovered.bg_fill = palette.panel_alt;
     visuals.widgets.hovered.weak_bg_fill = palette.panel_alt;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, palette.border);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, palette.muted);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, palette.text);
     visuals.widgets.hovered.rounding = egui::Rounding::same(8.0);
     visuals.widgets.active.bg_fill = palette.accent_soft;
@@ -136,6 +141,11 @@ pub fn apply(ctx: &Context, theme: Theme) {
     );
     load_font(
         &mut fonts,
+        "Chibi Sans Bold",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    );
+    load_font(
+        &mut fonts,
         "Chibi Serif",
         "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
     );
@@ -145,6 +155,10 @@ pub fn apply(ctx: &Context, theme: Theme) {
             vec!["Chibi Sans".to_string(), "Ubuntu-Light".to_string()],
         );
     }
+    fonts.families.insert(
+        FontFamily::Name("Chibi Sans Bold".into()),
+        vec!["Chibi Sans Bold".to_string(), "Chibi Sans".to_string()],
+    );
     if fonts.font_data.contains_key("Chibi Serif") {
         fonts.families.insert(
             FontFamily::Name("Chibi Serif".into()),
@@ -186,6 +200,10 @@ fn load_font(fonts: &mut FontDefinitions, name: &str, path: &str) {
 
 pub fn serif(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("Chibi Serif".into()))
+}
+
+pub fn bold_family() -> FontFamily {
+    FontFamily::Name("Chibi Sans Bold".into())
 }
 
 pub fn clamp(value: &str, max_chars: usize) -> String {

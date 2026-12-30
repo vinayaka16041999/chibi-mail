@@ -11,9 +11,12 @@ use crate::ui::theme;
 /// italic, links, lists, headings, blockquotes and preformatted text. Unknown
 /// tags are ignored and text content is always preserved, so malformed HTML
 /// never panics.
-pub fn render(ui: &mut Ui, html: &str) {
+pub fn render(ui: &mut Ui, html: &str, palette: &theme::Palette) {
     let tokens = tokenize(html);
-    let mut state = RenderState::default();
+    let mut state = RenderState {
+        palette: Some(*palette),
+        ..Default::default()
+    };
     state.run(ui, &tokens);
 }
 
@@ -84,6 +87,8 @@ impl Tag {
 /// Tokenize the whole document. Never panics: a stray `<` or unterminated tag
 /// degrades to literal text.
 fn tokenize(html: &str) -> Vec<Token> {
+    let filtered = strip_nonprose(html);
+    let html = filtered.as_str();
     let mut tokens = Vec::new();
     let bytes = html.as_bytes();
     let mut i = 0usize;
@@ -114,6 +119,65 @@ fn tokenize(html: &str) -> Vec<Token> {
 
     flush_text(&mut tokens, html, text_start, html.len());
     tokens
+}
+
+fn strip_nonprose(html: &str) -> String {
+    let mut output = String::with_capacity(html.len());
+    let mut cursor = 0usize;
+    let mut skipping: Option<String> = None;
+
+    while cursor < html.len() {
+        if let Some(tag) = skipping.take() {
+            let closing = format!("</{tag}");
+            let lowercase = html[cursor..].to_ascii_lowercase();
+            let Some(relative) = lowercase.find(&closing) else {
+                break;
+            };
+            let close_start = cursor + relative;
+            let Some(close_end) = html[close_start..].find('>') else {
+                break;
+            };
+            cursor = close_start + close_end + 1;
+            continue;
+        }
+
+        let Some(relative) = html[cursor..].find('<') else {
+            output.push_str(&html[cursor..]);
+            break;
+        };
+        let tag_start = cursor + relative;
+        output.push_str(&html[cursor..tag_start]);
+        let Some(tag_end_relative) = html[tag_start..].find('>') else {
+            output.push_str(&html[tag_start..]);
+            break;
+        };
+        let tag_end = tag_start + tag_end_relative + 1;
+        let source = &html[tag_start..tag_end];
+        if let Some((name, closing, self_closing)) = raw_tag_info(source) {
+            if !closing && !self_closing && matches!(name.as_str(), "script" | "style") {
+                skipping = Some(name);
+            } else {
+                output.push_str(source);
+            }
+        } else {
+            output.push_str(source);
+        }
+        cursor = tag_end;
+    }
+    output
+}
+
+fn raw_tag_info(source: &str) -> Option<(String, bool, bool)> {
+    let inner = source.strip_prefix('<')?.strip_suffix('>')?.trim();
+    let closing = inner.starts_with('/');
+    let inner = inner.strip_prefix('/').unwrap_or(inner).trim();
+    let self_closing = inner.ends_with('/');
+    let name = inner
+        .chars()
+        .take_while(|ch| ch.is_ascii_alphanumeric())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    (!name.is_empty()).then_some((name, closing, self_closing))
 }
 
 fn flush_text(tokens: &mut Vec<Token>, html: &str, start: usize, end: usize) {
@@ -235,6 +299,7 @@ impl Span {
 
 #[derive(Default)]
 struct RenderState {
+    palette: Option<theme::Palette>,
     // inline spans accumulated for the current paragraph / block
     spans: Vec<Span>,
     // current inline style
@@ -300,9 +365,7 @@ impl RenderState {
             .spans
             .last()
             .map(|last| {
-                last.style_key() == span.style_key()
-                    && last.link.is_none()
-                    && span.link.is_none()
+                last.style_key() == span.style_key() && last.link.is_none() && span.link.is_none()
             })
             .unwrap_or(false);
         if merge {
@@ -462,10 +525,17 @@ impl RenderState {
             return;
         }
         let spans = std::mem::take(&mut self.spans);
+        let palette = self
+            .palette
+            .unwrap_or_else(|| theme::Palette::for_theme(theme::Theme::Light));
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
             for span in spans {
-                let mut rt = RichText::new(span.text);
+                let mut rt = RichText::new(span.text).color(if span.muted {
+                    palette.muted
+                } else {
+                    palette.text
+                });
                 if span.bold {
                     rt = rt.strong();
                 }
@@ -478,12 +548,9 @@ impl RenderState {
                 if let Some(sz) = span.size {
                     rt = rt.size(sz);
                 }
-                if span.muted {
-                    rt = rt.color(ui.visuals().weak_text_color());
-                }
                 match span.link {
                     Some(href) => {
-                        rt = rt.color(theme::ACCENT).underline();
+                        rt = rt.color(palette.accent).underline();
                         let resp = ui.add(egui::Label::new(rt).sense(egui::Sense::click()));
                         if resp.clicked() {
                             open_link(&href);
@@ -611,10 +678,35 @@ fn open_link(href: &str) {
     }
     // Only open http(s)/mailto; skip javascript: and other schemes.
     let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("http://")
-        || lower.starts_with("https://")
-        || lower.starts_with("mailto:")
+    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:")
     {
         let _ = open::that(trimmed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{tokenize, Token};
+
+    #[test]
+    fn scripts_and_styles_are_not_prose_and_links_survive() {
+        let tokens = tokenize(
+            "<p>before</p><script>alert('no')</script><style>hidden</style><p><a href=\"https://example.test\">after</a></p>",
+        );
+        let text = tokens
+            .iter()
+            .filter_map(|token| match token {
+                Token::Text(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<String>();
+        assert!(text.contains("before"));
+        assert!(text.contains("after"));
+        assert!(!text.contains("alert"));
+        assert!(!text.contains("hidden"));
+        assert!(tokens.iter().any(|token| matches!(
+            token,
+            Token::Open(_, Some(href)) if href == "https://example.test"
+        )));
     }
 }
